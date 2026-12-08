@@ -7,7 +7,10 @@
     [int]$MinCount = 3,
     [string]$Branch = "main",
     [switch]$MeasureOnly,
-    [string]$CsvPath
+    [string]$CsvPath,
+    [switch]$MergeOnly,
+    [string]$LocalCsvPath,
+    [string]$RemoteCsvPath
 )
 
 $ErrorActionPreference = "Stop"
@@ -38,7 +41,8 @@ function Get-RowIp {
 function Import-SpeedRows {
     param(
         [string]$Path,
-        [switch]$AllIps
+        [switch]$AllIps,
+        [switch]$ApplyLatencyLimit
     )
     if (-not (Test-Path -LiteralPath $Path)) { return @() }
     $rows = @(Import-Csv -LiteralPath $Path -Encoding UTF8)
@@ -57,9 +61,12 @@ function Import-SpeedRows {
         $speed = 0.0
         $latency = 0.0
         $loss = 1.0
-        [void][double]::TryParse("$speedText", [ref]$speed)
-        [void][double]::TryParse("$latencyText", [ref]$latency)
-        [void][double]::TryParse("$lossText", [ref]$loss)
+        $speedValid = [double]::TryParse("$speedText", [ref]$speed)
+        $latencyValid = [double]::TryParse("$latencyText", [ref]$latency)
+        $lossValid = [double]::TryParse("$lossText", [ref]$loss)
+        if ($ApplyLatencyLimit -and (-not ($speedValid -and $latencyValid -and $lossValid) -or
+            -not ($latency -ge 0 -and $latency -le $MaxLatency) -or
+            [double]::IsInfinity($speed) -or $loss -ne 0)) { continue }
         if ($ip -and $speed -ge $MinSpeed -and $loss -le 0) {
             [pscustomobject]@{
                 Ip        = $ip
@@ -115,15 +122,60 @@ function Export-SpeedRows {
     $exportRows | Export-Csv -LiteralPath $Path -NoTypeInformation -Encoding UTF8
 }
 
+function Save-SpeedRows {
+    param(
+        [object[]]$Rows,
+        [string]$Path
+    )
+    $scratch = Join-Path (Split-Path -Parent $Path) ('.cfst-' + [guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($scratch)
+    try {
+        $newCsv = Join-Path $scratch 'result.csv'
+        Export-SpeedRows -Rows $Rows -Path $newCsv
+        if ([IO.File]::Exists($Path)) {
+            [IO.File]::Replace($newCsv, $Path, (Join-Path $scratch 'previous.csv'))
+        }
+        else {
+            [IO.File]::Move($newCsv, $Path)
+        }
+    }
+    finally {
+        Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
 $targetCsv = Join-Path $repoRoot "cloudflare-result.csv"
 if ($PSBoundParameters.ContainsKey('CsvPath')) {
-    if (-not $MeasureOnly -or [string]::IsNullOrWhiteSpace($CsvPath)) {
-        throw "-CsvPath 仅用于 -MeasureOnly，且必须指定 CSV 路径。"
+    if (-not ($MeasureOnly -or $MergeOnly) -or [string]::IsNullOrWhiteSpace($CsvPath)) {
+        throw "-CsvPath 仅用于 -MeasureOnly 或 -MergeOnly，且必须指定 CSV 路径。"
     }
     $targetCsv = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CsvPath)
 }
 $maxNodes = Resolve-MaxNodes -Requested $MaxNodes
+
+if ($MergeOnly) {
+    if ($MeasureOnly -or -not $CsvPath -or -not $LocalCsvPath -or -not $RemoteCsvPath) {
+        throw '-MergeOnly 需要指定 -CsvPath、-LocalCsvPath 和 -RemoteCsvPath。'
+    }
+    if ($MinCount -lt 1 -or -not ($MaxLatency -ge 0 -and $MinSpeed -ge 0) -or
+        [double]::IsInfinity($MaxLatency) -or [double]::IsInfinity($MinSpeed)) {
+        throw '合并需要正整数 MinCount、有限且非负的 MaxLatency 和 MinSpeed。'
+    }
+    foreach ($snapshot in @($LocalCsvPath, $RemoteCsvPath)) {
+        if (-not (Test-Path -LiteralPath $snapshot -PathType Leaf)) {
+            throw '合并需要两份测速 CSV 快照。'
+        }
+    }
+    $rows = @(Import-SpeedRows -Path $LocalCsvPath -ApplyLatencyLimit) +
+        @(Import-SpeedRows -Path $RemoteCsvPath -ApplyLatencyLimit)
+    $mergedRows = @(Merge-SpeedRows -Rows $rows -Limit $maxNodes)
+    if ($mergedRows.Count -lt $MinCount) {
+        throw "合并后有效测速结果仅 $($mergedRows.Count) 条，小于最低要求 $MinCount。"
+    }
+    Save-SpeedRows -Rows $mergedRows -Path $targetCsv
+    return
+}
 
 if ([string]::IsNullOrWhiteSpace($CloudflareST)) {
     $candidates = @(
@@ -246,14 +298,7 @@ try {
     }
 
     if ($MeasureOnly) {
-        $newTargetCsv = Join-Path $workDir 'cloudflare-result.csv'
-        Export-SpeedRows -Rows $mergedRows -Path $newTargetCsv
-        if ([IO.File]::Exists($targetCsv)) {
-            [IO.File]::Replace($newTargetCsv, $targetCsv, (Join-Path $workDir 'previous.csv'))
-        }
-        else {
-            [IO.File]::Move($newTargetCsv, $targetCsv)
-        }
+        Save-SpeedRows -Rows $mergedRows -Path $targetCsv
         Write-Host "测速完成。保留 IP 数量: $($mergedRows.Count) / 上限 $maxNodes（新测 $($newRows.Count) + 复测合格 $($prevRows.Count)）"
         return
     }
