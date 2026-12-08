@@ -10,7 +10,9 @@
     [string]$CsvPath,
     [switch]$MergeOnly,
     [string]$LocalCsvPath,
-    [string]$RemoteCsvPath
+    [string]$RemoteCsvPath,
+    [ValidateRange(1, 2147483)]
+    [int]$CfstTimeoutSeconds = 1800
 )
 
 $ErrorActionPreference = "Stop"
@@ -216,6 +218,69 @@ try {
             [string]$Label
         )
         Write-Host "测速（$Label）..."
+        if ($MeasureOnly) {
+            $startInfo = New-Object Diagnostics.ProcessStartInfo
+            $startInfo.FileName = $CloudflareST
+            $startInfo.WorkingDirectory = $cfstDir
+            # 继承输出句柄，避免等待子进程关闭重定向的管道。
+            $startInfo.UseShellExecute = $false
+            if ($PSVersionTable.PSEdition -eq 'Desktop') {
+                # PowerShell 5.1 没有 ArgumentList，按 Windows 命令行规则转义。
+                $startInfo.Arguments = ($Arguments | ForEach-Object {
+                    '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
+                }) -join ' '
+            }
+            else {
+                foreach ($argument in $Arguments) {
+                    $startInfo.ArgumentList.Add($argument)
+                }
+            }
+
+            $process = New-Object Diagnostics.Process
+            $process.StartInfo = $startInfo
+            $started = $false
+            try {
+                $started = $process.Start()
+                if (-not $process.WaitForExit($CfstTimeoutSeconds * 1000)) {
+                    throw [TimeoutException]::new("CloudflareSpeedTest 测速（$Label）超过 $CfstTimeoutSeconds 秒。")
+                }
+                if ($process.ExitCode -ne 0) {
+                    throw "CloudflareSpeedTest 运行失败（$Label），退出码: $($process.ExitCode)"
+                }
+            }
+            finally {
+                try {
+                    if ($started -and -not $process.HasExited) {
+                        if ($env:OS -eq 'Windows_NT') {
+                            $taskkillExitCode = & {
+                                $ErrorActionPreference = 'Continue'
+                                $PSNativeCommandUseErrorActionPreference = $false
+                                & (Join-Path $env:SystemRoot 'System32\taskkill.exe') /PID $process.Id /T /F 2>&1 | Out-Null
+                                $LASTEXITCODE
+                            }
+                            if ($taskkillExitCode -ne 0) {
+                                Write-Warning "测速进程树（$Label）清理未得到确认，taskkill 退出码: $taskkillExitCode。"
+                                if (-not $process.HasExited) { $process.Kill() }
+                            }
+                        }
+                        else {
+                            $process.Kill($true)
+                        }
+                        if (-not $process.WaitForExit(5000)) {
+                            Write-Warning "测速进程（$Label）仍未退出，PID: $($process.Id)。"
+                        }
+                    }
+                }
+                catch {
+                    Write-Warning "测速进程树（$Label）清理未完成。$($_.Exception.Message)"
+                }
+                finally {
+                    $process.Dispose()
+                }
+            }
+            return
+        }
+
         Push-Location -LiteralPath $cfstDir
         try {
             & ".\$cfstExe" @Arguments
