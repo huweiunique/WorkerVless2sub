@@ -128,13 +128,18 @@ try {
         $origin = $null
         if ($fetchUrls.Count -ne 1 -or $pushUrls.Count -ne 1 -or $fetchUrls[0] -cne $pushUrls[0] -or
             -not [uri]::TryCreate($fetchUrls[0], [UriKind]::Absolute, [ref]$origin) -or
-            $origin.Scheme -ne 'https' -or -not $origin.Host -or $origin.UserInfo -or
-            $origin.Query -or $origin.Fragment -or $fetchUrls[0] -match '^https://[^/]*@') {
-            throw 'origin 的拉取和推送必须使用同一个 HTTPS URL。请通过 Git 凭据助手认证。'
+            -not $origin.Host -or $origin.Query -or $origin.Fragment) {
+            throw 'origin 的拉取和推送必须使用同一个 HTTPS 或 SSH URL。'
+        }
+        $httpsOrigin = $origin.Scheme -eq 'https' -and -not $origin.UserInfo -and $fetchUrls[0] -notmatch '^https://[^/]*@'
+        $sshOrigin = $origin.Scheme -eq 'ssh' -and $origin.UserInfo -ceq 'git'
+        if (-not ($httpsOrigin -or $sshOrigin)) {
+            throw 'origin 必须使用不含凭据的 HTTPS URL，或使用 git 用户的 SSH URL。'
         }
 
         $proxy = $env:CFST_GIT_PROXY
         if ($proxy) {
+            if (-not $httpsOrigin) { throw 'CFST_GIT_PROXY 仅适用于 HTTPS origin。' }
             $proxyUri = $null
             if (-not [uri]::TryCreate($proxy, [UriKind]::Absolute, [ref]$proxyUri) -or
                 $proxyUri.Scheme -notin @('http', 'https', 'socks4', 'socks4a', 'socks5', 'socks5h') -or
