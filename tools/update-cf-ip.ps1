@@ -32,6 +32,46 @@ function Resolve-MaxNodes {
     return 30
 }
 
+function Wait-CfstPortHeadroom {
+    if ($env:OS -ne 'Windows_NT') { return }
+
+    try {
+        $setting = Get-NetTCPSetting -SettingName Internet -ErrorAction Stop
+        $firstPort = [int]$setting.DynamicPortRangeStartPort
+        $portCount = [int]$setting.DynamicPortRangeNumberOfPorts
+        if ($firstPort -lt 1 -or $portCount -lt 1) { throw '动态端口范围无效。' }
+        $lastPort = $firstPort + $portCount - 1
+    }
+    catch {
+        Write-Warning "无法读取动态 TCP 端口范围。本轮按 64 并发测速。$($_.Exception.Message)"
+        return
+    }
+
+    $minimumFree = [Math]::Ceiling($portCount / 4)
+    $maxChecks = 5
+    for ($check = 1; $check -le $maxChecks; $check++) {
+        try {
+            $usedPorts = @(Get-NetTCPConnection -ErrorAction Stop |
+                Where-Object { $_.LocalPort -ge $firstPort -and $_.LocalPort -le $lastPort } |
+                Select-Object -ExpandProperty LocalPort -Unique).Count
+        }
+        catch {
+            Write-Warning "无法读取动态 TCP 端口占用。本轮按 64 并发测速。$($_.Exception.Message)"
+            return
+        }
+        $free = $portCount - $usedPorts
+        if ($free -ge $minimumFree) {
+            Write-Host "动态 TCP 端口余量估算: $free / $portCount。"
+            return
+        }
+        if ($check -lt $maxChecks) {
+            Write-Warning "动态 TCP 端口余量估算仅 $free / $portCount。等待 15 秒后重查。"
+            Start-Sleep -Seconds 15
+        }
+    }
+    throw "等待 60 秒后动态 TCP 端口余量估算仍仅 $free / $portCount。本轮停止新增测速连接。"
+}
+
 function Get-RowIp {
     param($Row)
     $ip = $Row.'IP 地址'
@@ -219,6 +259,8 @@ try {
         )
         Write-Host "测速（$Label）..."
         if ($MeasureOnly) {
+            Wait-CfstPortHeadroom
+            $Arguments += @('-n', '64')
             $startInfo = New-Object Diagnostics.ProcessStartInfo
             $startInfo.FileName = $CloudflareST
             $startInfo.WorkingDirectory = $cfstDir
@@ -258,21 +300,27 @@ try {
                                 & (Join-Path $env:SystemRoot 'System32\taskkill.exe') /PID $process.Id /T /F 2>&1 | Out-Null
                                 $LASTEXITCODE
                             }
-                            if ($taskkillExitCode -ne 0) {
-                                Write-Warning "测速进程树（$Label）清理未得到确认，taskkill 退出码: $taskkillExitCode。"
-                                if (-not $process.HasExited) { $process.Kill() }
+                            if ($taskkillExitCode -ne 0 -and -not $process.HasExited) {
+                                $process.Kill()
+                                [void]$process.WaitForExit(5000)
+                                throw "测速进程树清理未得到确认，taskkill 退出码: $taskkillExitCode。"
                             }
                         }
                         else {
                             $process.Kill($true)
                         }
                         if (-not $process.WaitForExit(5000)) {
-                            Write-Warning "测速进程（$Label）仍未退出，PID: $($process.Id)。"
+                            throw '测速进程仍未退出。'
                         }
+                    }
+                    if ($started -and $process.HasExited) {
+                        Write-Host "测速进程已退出（$Label），PID: $($process.Id)。"
                     }
                 }
                 catch {
-                    Write-Warning "测速进程树（$Label）清理未完成。$($_.Exception.Message)"
+                    $cleanupError = [InvalidOperationException]::new("未确认测速进程树（$Label）已释放，PID: $($process.Id)。", $_.Exception)
+                    $cleanupError.Data['CfstCleanupFailed'] = $true
+                    throw $cleanupError
                 }
                 finally {
                     $process.Dispose()
@@ -348,6 +396,7 @@ try {
             }
         }
         catch {
+            if ($_.Exception.Data['CfstCleanupFailed']) { throw }
             Write-Warning "上一轮 IP 复测失败，本轮仅保留新测 IP。$($_.Exception.Message)"
         }
         finally {
