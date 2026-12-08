@@ -5,7 +5,9 @@
     [double]$MaxLatency = 200,
     [double]$MinSpeed = 5,
     [int]$MinCount = 3,
-    [string]$Branch = "main"
+    [string]$Branch = "main",
+    [switch]$MeasureOnly,
+    [string]$CsvPath
 )
 
 $ErrorActionPreference = "Stop"
@@ -38,8 +40,8 @@ function Import-SpeedRows {
         [string]$Path,
         [switch]$AllIps
     )
-    if (-not (Test-Path $Path)) { return @() }
-    $rows = @(Import-Csv -Path $Path -Encoding UTF8)
+    if (-not (Test-Path -LiteralPath $Path)) { return @() }
+    $rows = @(Import-Csv -LiteralPath $Path -Encoding UTF8)
     foreach ($row in $rows) {
         $ip = Get-RowIp -Row $row
         if (-not $ip) { continue }
@@ -110,14 +112,17 @@ function Export-SpeedRows {
             '地区码'           = $row.Region
         }
     }
-    $exportRows | Export-Csv -Path $Path -NoTypeInformation -Encoding UTF8
+    $exportRows | Export-Csv -LiteralPath $Path -NoTypeInformation -Encoding UTF8
 }
 
-$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$workNewCsv = Join-Path $repoRoot "result-new.csv"
-$workPrevCsv = Join-Path $repoRoot "result-prev.csv"
-$prevIpsFile = Join-Path $repoRoot "prev-ips.txt"
+$repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
 $targetCsv = Join-Path $repoRoot "cloudflare-result.csv"
+if ($PSBoundParameters.ContainsKey('CsvPath')) {
+    if (-not $MeasureOnly -or [string]::IsNullOrWhiteSpace($CsvPath)) {
+        throw "-CsvPath 仅用于 -MeasureOnly，且必须指定 CSV 路径。"
+    }
+    $targetCsv = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CsvPath)
+}
 $maxNodes = Resolve-MaxNodes -Requested $MaxNodes
 
 if ([string]::IsNullOrWhiteSpace($CloudflareST)) {
@@ -128,15 +133,25 @@ if ([string]::IsNullOrWhiteSpace($CloudflareST)) {
         (Join-Path $PSScriptRoot "cfst.exe"),
         (Join-Path $PSScriptRoot "CloudflareST.exe")
     )
-    $CloudflareST = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+    $CloudflareST = $candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
 }
 
-if (-not $CloudflareST -or -not (Test-Path $CloudflareST)) {
+if (-not $CloudflareST -or -not (Test-Path -LiteralPath $CloudflareST -PathType Leaf)) {
     throw "找不到 CloudflareSpeedTest。请把 cfst.exe 放到仓库根目录，或使用 -CloudflareST 指定路径。"
 }
+$CloudflareST = (Resolve-Path -LiteralPath $CloudflareST).Path
 
-Push-Location $repoRoot
+$workDir = $repoRoot
+Push-Location -LiteralPath $repoRoot
 try {
+    if ($MeasureOnly) {
+        $workDir = Join-Path (Split-Path -Parent $targetCsv) ('.cfst-' + [guid]::NewGuid().ToString('N'))
+        [void][IO.Directory]::CreateDirectory($workDir)
+    }
+    $workNewCsv = Join-Path $workDir "result-new.csv"
+    $workPrevCsv = Join-Path $workDir "result-prev.csv"
+    $prevIpsFile = Join-Path $workDir "prev-ips.txt"
+
     Write-Host "运行 CloudflareSpeedTest: $CloudflareST"
     Write-Host "节点上限: $maxNodes（BEST_IP_MAX）"
 
@@ -149,7 +164,7 @@ try {
             [string]$Label
         )
         Write-Host "测速（$Label）..."
-        Push-Location $cfstDir
+        Push-Location -LiteralPath $cfstDir
         try {
             & ".\$cfstExe" @Arguments
             if ($LASTEXITCODE -ne 0) {
@@ -175,16 +190,16 @@ try {
         "-o", $workNewCsv
     ))
 
-    if (-not (Test-Path $workNewCsv)) {
+    if (-not (Test-Path -LiteralPath $workNewCsv)) {
         throw "未生成测速结果: $workNewCsv"
     }
 
-    $newRows = Import-SpeedRows -Path $workNewCsv
+    $newRows = @(Import-SpeedRows -Path $workNewCsv)
 
     # 第二轮：复测上一轮 cloudflare-result.csv 中的 IP，合格的参与合并
     $prevRows = @()
     $prevIps = @()
-    if (Test-Path $targetCsv) {
+    if (Test-Path -LiteralPath $targetCsv) {
         $prevIps = @(
             Import-SpeedRows -Path $targetCsv -AllIps |
                 ForEach-Object { $_.Ip } |
@@ -208,8 +223,8 @@ try {
                 "-p", "0",
                 "-o", $workPrevCsv
             ))
-            if (Test-Path $workPrevCsv) {
-                $prevRows = Import-SpeedRows -Path $workPrevCsv
+            if (Test-Path -LiteralPath $workPrevCsv) {
+                $prevRows = @(Import-SpeedRows -Path $workPrevCsv)
             }
             else {
                 Write-Warning "上一轮 IP 复测未生成结果文件，本轮仅保留新测 IP。"
@@ -219,20 +234,34 @@ try {
             Write-Warning "上一轮 IP 复测失败，本轮仅保留新测 IP。$($_.Exception.Message)"
         }
         finally {
-            Remove-Item $prevIpsFile -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $prevIpsFile -Force -ErrorAction SilentlyContinue
         }
     }
 
-    $mergedRows = Merge-SpeedRows -Rows @($newRows + $prevRows) -Limit $maxNodes
+    $mergedRows = @(Merge-SpeedRows -Rows @($newRows + $prevRows) -Limit $maxNodes)
+    if ($MeasureOnly) { $MinCount = [Math]::Max(1, $MinCount) }
 
     if ($mergedRows.Count -lt $MinCount) {
         throw "合并后有效测速结果仅 $($mergedRows.Count) 条，小于最低要求 $MinCount；本次不覆盖旧结果。"
     }
 
+    if ($MeasureOnly) {
+        $newTargetCsv = Join-Path $workDir 'cloudflare-result.csv'
+        Export-SpeedRows -Rows $mergedRows -Path $newTargetCsv
+        if ([IO.File]::Exists($targetCsv)) {
+            [IO.File]::Replace($newTargetCsv, $targetCsv, (Join-Path $workDir 'previous.csv'))
+        }
+        else {
+            [IO.File]::Move($newTargetCsv, $targetCsv)
+        }
+        Write-Host "测速完成。保留 IP 数量: $($mergedRows.Count) / 上限 $maxNodes（新测 $($newRows.Count) + 复测合格 $($prevRows.Count)）"
+        return
+    }
+
     Export-SpeedRows -Rows $mergedRows -Path $targetCsv
 
-    Remove-Item $workNewCsv -Force -ErrorAction SilentlyContinue
-    Remove-Item $workPrevCsv -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $workNewCsv -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $workPrevCsv -Force -ErrorAction SilentlyContinue
 
     git add -- cloudflare-result.csv
     git diff --cached --quiet
@@ -259,8 +288,11 @@ try {
 }
 finally {
     Pop-Location
+    if ($MeasureOnly -and $workDir -ne $repoRoot) {
+        Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
     $clearScript = Join-Path $PSScriptRoot "clear-cf-net.ps1"
-    if (Test-Path $clearScript) {
+    if (-not $MeasureOnly -and (Test-Path -LiteralPath $clearScript)) {
         Write-Host ""
         Write-Host "清理测速网络残留..."
         & $clearScript
