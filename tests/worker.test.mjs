@@ -128,6 +128,7 @@ test('转换请求使用有效的临时 UUID，并在响应中恢复原 UUID', a
       ADD: '192.0.2.1:443#fixture'
     });
     assert.ok(converterRequest);
+    assert.equal(converterRequest.searchParams.get('udp'), 'true');
     assert.match(temporaryUuid, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i);
     assert.equal(response.status, 200);
     assert.match(await response.text(), new RegExp(originalUuid));
@@ -193,4 +194,62 @@ test('all measured and fixed nodes merge with duplicate addresses removed', asyn
   assert.ok(nodes.some(node => node.hostname === '[2001:db8::1]'));
   const filtered = await measuredSubscription({ fixed: '192.0.2.200', search: { minSpeed: '40' } });
   assert.equal(filtered.length, 3, 'speed filter affects measured nodes; fixed node remains');
+});
+
+test('通用订阅 Clash/Mihomo 转换默认启用 udp=true，保留 XHTTP 参数且不影响 Surge', async () => {
+  const originalFetch = globalThis.fetch;
+  const xhttpInput = 'vless://00000000-0000-4000-8000-000000000001@origin.example.com:443?encryption=none&security=tls&sni=origin.example.com&fp=chrome&type=xhttp&host=origin.example.com&path=%2Fxhttp&mode=packet-up#XHTTP节点';
+
+  try {
+    for (const [format, expectedTarget, expectedUdp, body] of [
+      ['clash', 'clash', 'true', 'proxies:\n  - name: XHTTP节点\n'],
+      ['mihomo', 'clash', 'true', 'proxies:\n  - name: XHTTP节点\n'],
+      ['surge', 'surge', 'false', '[Proxy]\nXHTTP节点 = direct\n']
+    ]) {
+      let converterUrl;
+      globalThis.fetch = async input => {
+        const url = String(input);
+        if (url === 'https://fixture.example/ips.csv') return new Response('');
+        if (url === 'https://fixture.example/fixed.txt') return new Response('192.0.2.1:443#fixture');
+        converterUrl = new URL(url);
+        return new Response(body);
+      };
+      const req = new URL('http://localhost:8787/sub');
+      req.searchParams.set('node64', Buffer.from(xhttpInput).toString('base64url'));
+      req.searchParams.set('format', format);
+      const res = await worker.fetch(new Request(req), {
+        SUBAPI: 'https://converter.example.com',
+        SUBCONFIG: 'https://config.example.com/config.ini',
+        BEST_IP_CSV: 'https://fixture.example/ips.csv',
+        FIXED_ADDRESSES_URL: 'https://fixture.example/fixed.txt'
+      });
+      assert.equal(res.status, 200, format);
+      assert.ok(converterUrl, format);
+      assert.equal(converterUrl.searchParams.get('target'), expectedTarget, format);
+      assert.deepEqual(converterUrl.searchParams.getAll('udp'), [expectedUdp], format);
+    }
+
+    // base64 输出完整保留 XHTTP 参数
+    globalThis.fetch = async input => {
+      const url = String(input);
+      if (url === 'https://fixture.example/ips.csv') return new Response('');
+      return new Response('192.0.2.1:443#fixture');
+    };
+    const req = new URL('http://localhost:8787/sub');
+    req.searchParams.set('node64', Buffer.from(xhttpInput).toString('base64url'));
+    req.searchParams.set('format', 'base64');
+    const res = await worker.fetch(new Request(req), {
+      BEST_IP_CSV: 'https://fixture.example/ips.csv',
+      FIXED_ADDRESSES_URL: 'https://fixture.example/fixed.txt'
+    });
+    assert.equal(res.status, 200);
+    const out = new URL(Buffer.from(await res.text(), 'base64').toString('utf8').trim());
+    assert.equal(out.hostname, '192.0.2.1');
+    assert.equal(out.searchParams.get('type'), 'xhttp');
+    assert.equal(out.searchParams.get('mode'), 'packet-up');
+    assert.equal(out.searchParams.get('host'), 'origin.example.com');
+    assert.equal(out.searchParams.get('path'), '/xhttp');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

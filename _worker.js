@@ -1381,6 +1381,7 @@ async function genericVlessSubscription(url, env) {
 		}
 		if (configPreset && !presetConfig) throw new Error('未知的 configPreset');
 		if (converterConfig) converterUrl += '&config=' + encodeURIComponent(converterConfig);
+		if (target === 'clash') converterUrl += '&udp=true';
 		if (target === 'surge') converterUrl += '&ver=4&udp=false&expand=true';
 
 		const converted = await fetch(converterUrl, {
@@ -1685,7 +1686,7 @@ export default {
 			}
 			return await subHtml(request);
 		} else if ((userAgent.includes('clash') || userAgent.includes('meta') || userAgent.includes('mihomo') || (format === 'clash' && !isSubConverterRequest)) && !userAgent.includes('nekobox') && !userAgent.includes('cf-workers-sub')) {
-			subConverterUrl = `${subProtocol}://${subConverter}/sub?target=clash&url=${encodeURIComponent(subConverterUrl)}&insert=false&config=${encodeURIComponent(subConfig)}&emoji=true&list=false&tfo=false&scv=${scv}&fdn=false&sort=false&new_name=true`;
+			subConverterUrl = `${subProtocol}://${subConverter}/sub?target=clash&url=${encodeURIComponent(subConverterUrl)}&insert=false&config=${encodeURIComponent(subConfig)}&emoji=true&list=false&tfo=false&scv=${scv}&fdn=false&sort=false&new_name=true&udp=true`;
 		} else if ((userAgent.includes('sing-box') || userAgent.includes('singbox') || (format === 'singbox' && !isSubConverterRequest)) && !userAgent.includes('cf-workers-sub')) {
 			if (协议类型 == 'VMess' && url.href.includes('path=')) {
 				const 路径参数前部分 = url.href.split('path=')[0];
