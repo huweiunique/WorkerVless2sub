@@ -5,11 +5,10 @@ import vm from 'node:vm';
 
 const source = await readFile(process.env.WORKER_TEST_SOURCE || new URL('../_worker.js', import.meta.url), 'utf8');
 const worker = (await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`)).default;
-const TEMPLATE_ROOT = 'https://raw.githubusercontent.com/DustinWin/ruleset_geodata/main/rule_templates/';
-const FULL = TEMPLATE_ROOT + 'DustinWin_Full.ini';
-const LITE = TEMPLATE_ROOT + 'DustinWin_Lite.ini';
+const DEFAULT_TEMPLATE = 'https://raw.githubusercontent.com/cmliu/ACL4SSR/main/Clash/config/ACL4SSR_Online_Mini_MultiMode_CF.ini';
+const PRESET = 'acl4ssr-mini-multimode';
 const CUSTOM = 'https://config.example.com/custom.ini?theme=one&mode=two';
-const LEGACY = ['acl4ssr-multimode', 'acl4ssr-full', 'enihsyou', 'clashcustomrule'];
+const LEGACY = ['acl4ssr-multimode', 'acl4ssr-full', 'enihsyou', 'clashcustomrule', 'dustinwin-full', 'dustinwin-lite'];
 const NODE = 'vless://00000000-0000-4000-8000-000000000001@origin.example.com:443?security=tls&type=ws#fixture';
 
 async function conversion(params = {}, env = {}, legacyRoute = false) {
@@ -38,19 +37,19 @@ async function conversion(params = {}, env = {}, legacyRoute = false) {
   }
 }
 
-test('新默认与 Full/Lite 预设使用当前 DustinWin URL', async () => {
-  for (const [params, expected] of [[{}, FULL], [{ configPreset: 'dustinwin-full' }, FULL], [{ configPreset: 'dustinwin-lite' }, LITE]]) {
+test('新默认与内置预设使用 ACL4SSR Mini MultiMode CF URL', async () => {
+  for (const [params, expected] of [[{}, DEFAULT_TEMPLATE], [{ configPreset: PRESET }, DEFAULT_TEMPLATE]]) {
     const result = await conversion(params);
     assert.equal(result.status, 200, result.body);
     assert.equal(result.converterRequest.searchParams.get('config'), expected);
   }
 });
 
-test('旧订阅 URL 的四个 preset ID 迁移到 Full，不再使用旧模板', async () => {
+test('旧订阅 URL 的历史 preset ID 迁移到当前内置预设，不再使用旧模板', async () => {
   for (const configPreset of LEGACY) {
     const result = await conversion({ configPreset });
     assert.equal(result.status, 200, result.body);
-    assert.equal(result.converterRequest.searchParams.get('config'), FULL);
+    assert.equal(result.converterRequest.searchParams.get('config'), DEFAULT_TEMPLATE);
   }
 });
 
@@ -58,11 +57,11 @@ test('显式 URL、preset 和 SUBCONFIG 保持优先级，自定义旧 URL 不�
   const oldExplicit = 'https://raw.githubusercontent.com/cmliu/ACL4SSR/main/Clash/config/ACL4SSR_Online_Full_MultiMode.ini';
   for (const [params, env, expected] of [
     [{}, { SUBCONFIG: CUSTOM }, CUSTOM],
-    [{ configPreset: 'dustinwin-lite' }, { SUBCONFIG: CUSTOM }, LITE],
-    [{ config: CUSTOM, configPreset: 'dustinwin-lite' }, { SUBCONFIG: oldExplicit }, CUSTOM],
+    [{ configPreset: PRESET }, { SUBCONFIG: CUSTOM }, DEFAULT_TEMPLATE],
+    [{ config: CUSTOM, configPreset: PRESET }, { SUBCONFIG: oldExplicit }, CUSTOM],
     [{ config: oldExplicit, configPreset: 'acl4ssr-full' }, {}, oldExplicit],
     [{}, { SUBCONFIG: oldExplicit }, oldExplicit],
-    [{}, {}, FULL]
+    [{}, {}, DEFAULT_TEMPLATE]
   ]) {
     const result = await conversion(params, env);
     assert.equal(result.status, 200, result.body);
@@ -71,7 +70,7 @@ test('显式 URL、preset 和 SUBCONFIG 保持优先级，自定义旧 URL 不�
 });
 
 test('旧 host/uuid 转换入口也使用新默认，环境覆盖不会污染下个请求', async () => {
-  for (const [env, expected] of [[{}, FULL], [{ SUBCONFIG: CUSTOM }, CUSTOM], [{}, FULL]]) {
+  for (const [env, expected] of [[{}, DEFAULT_TEMPLATE], [{ SUBCONFIG: CUSTOM }, CUSTOM], [{}, DEFAULT_TEMPLATE]]) {
     const result = await conversion({}, env, true);
     assert.equal(result.status, 200, result.body);
     assert.equal(result.converterRequest.searchParams.get('config'), expected);
@@ -122,29 +121,29 @@ function pageRuntime(html, savedState = {}) {
   return { context, elements, alerts, restore: onReady, stored: () => JSON.parse(storage) };
 }
 
-test('首页只列出 Full、Lite 和自定义，环境覆盖时默认标签不冒充 Full', async () => {
+test('首页只列出 ACL4SSR Mini 预设和自定义，环境覆盖时默认标签不冒充内置预设', async () => {
   const html = await homepage();
   const page = pageRuntime(html);
-  assert.deepEqual(page.elements.configPreset.options.map(option => option.value), ['', 'dustinwin-full', 'dustinwin-lite', 'custom']);
-  assert.match(html, /默认配置（DustinWin Full）/);
+  assert.deepEqual(page.elements.configPreset.options.map(option => option.value), ['', PRESET, 'custom']);
+  assert.match(html, /默认配置（ACL4SSR Mini MultiMode CF）/);
   assert.match(html, /其他客户端需确认兼容性/);
   const customHtml = await homepage({ SUBCONFIG: CUSTOM });
   assert.match(customHtml, /默认配置（部署环境指定）/);
-  assert.doesNotMatch(customHtml, /默认配置（DustinWin Full）/);
-  assert.match(await homepage(), /默认配置（DustinWin Full）/);
+  assert.doesNotMatch(customHtml, /默认配置（ACL4SSR Mini MultiMode CF）/);
+  assert.match(await homepage(), /默认配置（ACL4SSR Mini MultiMode CF）/);
 });
 
 test('浏览器 v1 旧选择迁移并保存；再次加载及生成链接使用新 preset', async () => {
   const html = await homepage();
   for (const configPreset of LEGACY) {
     const page = pageRuntime(html, { link: NODE, format: 'clash', configPreset, configUrl: CUSTOM });
-    assert.equal(page.elements.configPreset.value, 'dustinwin-full');
-    assert.equal(page.stored().configPreset, 'dustinwin-full');
+    assert.equal(page.elements.configPreset.value, PRESET);
+    assert.equal(page.stored().configPreset, PRESET);
     assert.equal(page.stored().configUrl, CUSTOM);
     page.restore();
     vm.runInContext('generateLink()', page.context);
     const generated = new URL(page.elements.result.value);
-    assert.equal(generated.searchParams.get('configPreset'), 'dustinwin-full');
+    assert.equal(generated.searchParams.get('configPreset'), PRESET);
     assert.equal(generated.searchParams.get('token'), 'fixture-token');
     assert.equal(Buffer.from(generated.searchParams.get('node64'), 'base64url').toString(), NODE);
     assert.equal(page.elements.configUrl.style.display, 'none');
@@ -152,20 +151,20 @@ test('浏览器 v1 旧选择迁移并保存；再次加载及生成链接使用�
   }
 });
 
-test('自定义 URL 与新 Lite 选择恢复正常，反复切换及 Base64 隐藏不串配置', async () => {
+test('自定义 URL 与内置预设选择恢复正常，反复切换及 Base64 隐藏不串配置', async () => {
   const page = pageRuntime(await homepage(), { link: NODE, format: 'clash', configPreset: 'custom', configUrl: CUSTOM });
   assert.equal(page.elements.configPreset.value, 'custom');
   assert.equal(page.elements.configUrl.value, CUSTOM);
   assert.equal(page.elements.configUrl.style.display, 'block');
   vm.runInContext('generateLink()', page.context);
   assert.equal(new URL(page.elements.result.value).searchParams.get('config'), CUSTOM);
-  page.elements.configPreset.value = 'dustinwin-lite';
+  page.elements.configPreset.value = PRESET;
   vm.runInContext('toggleCustomConfig(); saveFormState(); generateLink()', page.context);
   assert.equal(page.elements.configUrl.style.display, 'none');
-  assert.equal(page.stored().configPreset, 'dustinwin-lite');
-  assert.equal(new URL(page.elements.result.value).searchParams.get('configPreset'), 'dustinwin-lite');
+  assert.equal(page.stored().configPreset, PRESET);
+  assert.equal(new URL(page.elements.result.value).searchParams.get('configPreset'), PRESET);
   page.restore();
-  assert.equal(page.elements.configPreset.value, 'dustinwin-lite');
+  assert.equal(page.elements.configPreset.value, PRESET);
   page.elements.format.value = 'base64';
   vm.runInContext('updateConfigVisibility(); generateLink()', page.context);
   assert.equal(page.elements.configGroup.style.display, 'none');

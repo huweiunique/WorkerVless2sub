@@ -11,7 +11,7 @@ let DLS = 7;
 let remarkIndex = 1;//CSV备注所在列偏移量
 
 let subConverter = 'SUBAPI.cmliussss.net';
-const DEFAULT_SUBCONFIG = 'https://raw.githubusercontent.com/DustinWin/ruleset_geodata/main/rule_templates/DustinWin_Full.ini';
+const DEFAULT_SUBCONFIG = 'https://raw.githubusercontent.com/cmliu/ACL4SSR/main/Clash/config/ACL4SSR_Online_Mini_MultiMode_CF.ini';
 let subConfig = DEFAULT_SUBCONFIG;
 let subProtocol = 'https';
 let noTLS = 'false';
@@ -894,12 +894,12 @@ async function subHtml(request) {
 					<div class="input-group" id="configGroup">
 						<label for="configPreset">策略配置</label>
 						<select id="configPreset" onchange="toggleCustomConfig(); saveFormState()">
-							<option value="">${subConfig === DEFAULT_SUBCONFIG ? '默认配置（DustinWin Full）' : '默认配置（部署环境指定）'}</option>
+							<option value="">${subConfig === DEFAULT_SUBCONFIG ? '默认配置（ACL4SSR Mini MultiMode CF）' : '默认配置（部署环境指定）'}</option>
 							${Object.entries(SUBCONFIG_PRESETS).map(([id, preset]) => '<option value="' + id + '">' + preset.label + '</option>').join('\n')}
 							<option value="custom">自定义配置 URL</option>
 						</select>
 						<input type="url" id="configUrl" placeholder="远程 .ini URL，例如 https://raw.githubusercontent.com/.../config.ini" style="display:none; margin-top:10px;" oninput="saveFormState()">
-						<p style="font-size:12px; line-height:1.6; margin-top:8px;">内置模板面向 Mihomo；Full / Lite 的广告组含 PASS，其他客户端需确认兼容性。更换模板不会增加节点协议支持。</p>
+						<p style="font-size:12px; line-height:1.6; margin-top:8px;">内置模板面向 Mihomo；广告拦截组含 PASS，其他客户端需确认兼容性。更换模板不会增加节点协议支持。</p>
 					</div>
 					
 					<button onclick="generateLink()">生成优选订阅</button>
@@ -1111,17 +1111,18 @@ const DEFAULT_FIXED_ADDRESSES_URL = 'https://raw.githubusercontent.com/huweiuniq
 
 // Live upstream templates and their maintained rule releases; no bundled stale copies.
 const SUBCONFIG_PRESETS = {
-  'dustinwin-full': { label: 'DustinWin Full（完整分流 / 去广告）', url: DEFAULT_SUBCONFIG },
-  'dustinwin-lite': { label: 'DustinWin Lite（精简分流 / 去广告）', url: 'https://raw.githubusercontent.com/DustinWin/ruleset_geodata/main/rule_templates/DustinWin_Lite.ini' }
+  'acl4ssr-mini-multimode': { label: 'ACL4SSR Mini MultiMode CF（精简分流 / 去广告）', url: DEFAULT_SUBCONFIG }
 };
 
 // Keep previously generated preset URLs working without fetching retired templates.
 // Explicit config URLs and deployment SUBCONFIG overrides remain user-controlled.
 const LEGACY_SUBCONFIG_PRESETS = {
-  'acl4ssr-multimode': 'dustinwin-full',
-  'acl4ssr-full': 'dustinwin-full',
-  'enihsyou': 'dustinwin-full',
-  'clashcustomrule': 'dustinwin-full'
+  'acl4ssr-multimode': 'acl4ssr-mini-multimode',
+  'acl4ssr-full': 'acl4ssr-mini-multimode',
+  'enihsyou': 'acl4ssr-mini-multimode',
+  'clashcustomrule': 'acl4ssr-mini-multimode',
+  'dustinwin-full': 'acl4ssr-mini-multimode',
+  'dustinwin-lite': 'acl4ssr-mini-multimode'
 };
 
 function resolveSubconfigPreset(preset) {
