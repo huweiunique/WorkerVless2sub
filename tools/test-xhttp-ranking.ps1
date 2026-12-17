@@ -255,6 +255,59 @@ IP,Region,Order,Rounds,OK,Downloads,Attempts,Latency,Cold,Warm,Jitter,Speed,Tota
     $oldList[0] = $newList[-1]
     if (@(New-XhttpRunoffPool -Challengers $newList -Incumbents $oldList).Count -ne 59) { throw '合并去重失败' }
 
+    # 最快的线路若多次失稳，不能靠本轮好成绩入榜。失败样本也必须留在窗口里。
+    . "$PSScriptRoot/xhttp-stability.ps1"
+    $sampleDir = Join-Path $dir 'samples'
+    $batch = $quality[0..3]
+    $batch | Export-Csv $inputFile -NoTypeInformation
+    $now = [datetime]::UtcNow
+    foreach ($minutes in 1500, 15, 10, 5, 0) {
+        $copy = @(Import-Csv $inputFile)
+        if ($minutes -eq 1500) { $copy[1].OK = 0 }
+        if ($minutes -eq 15) { $copy[0].OK = 0; $copy[2].Jitter = 900 }
+        if ($minutes -eq 10) { $copy[0].Warm = 700 }
+        $copy[3].Warm = 320
+        Save-XhttpSample -Directory $sampleDir -Rows $copy -At $now.AddMinutes(-$minutes)
+    }
+    if (@(Get-ChildItem $sampleDir -Filter '*.csv').Count -ne 4) { throw '24 小时窗口清理失败' }
+    & $rank -Report $inputFile -OutputPath $outputFile -SampleDir $sampleDir -MinCount 1
+    $stable = @(Import-Csv $outputFile)
+    if ($stable.Count -ne 3 -or $stable[0].'IP 地址' -ne $batch[1].IP -or $batch[0].IP -in $stable.'IP 地址') {
+        throw '跨时段稳定性排序或淘汰失败'
+    }
+    & $rank -Report $inputFile -OutputPath $outputFile -SampleDir $sampleDir -MinCount 1 -Light -History $inputFile
+    if ($batch[0].IP -in (Import-Csv $outputFile).'IP 地址') { throw '轻量复核遗漏稳定性检查' }
+
+    # 同一任务的两份失败只算一次，下一次独立失败才淘汰。未参与下载不记失败。
+    $dualDir = Join-Path $dir 'dual'
+    $dual = @($batch | Select-Object *, @{n='Attempts';e={3}}, @{n='TotalSpeed';e={5.5}})
+    $dual[0].Sustained = 4
+    $dual[1].Attempts = 0
+    $dual[1].Downloads = 0
+    $dual[1].Sustained = 0
+    $dual[2].Jitter = 160
+    Save-XhttpSample -Directory $dualDir -Rows $dual -At $now
+    Save-XhttpSample -Directory $dualDir -Rows ($dual + $dual) -At $now
+    $stats = Get-XhttpStability -Directory $dualDir -MaxWarmLatency 300
+    if ($stats[$dual[3].IP].PassedRuns -ne 1) { throw '同一任务产生多个独立通过记录' }
+    if ($stats[$dual[0].IP].Reject -or $stats[$dual[0].IP].Penalty -ne 8 -or
+        $stats[$dual[1].IP].Penalty -ne 0 -or $stats[$dual[2].IP].Penalty -ne 8) { throw '异常合并或下载判定错误' }
+    Save-XhttpSample -Directory $dualDir -Rows $dual -At $now.AddHours(-1)
+    if (!(Get-XhttpStability -Directory $dualDir -MaxWarmLatency 450)[$dual[0].IP].Reject) { throw '重复下载不达标未拦截' }
+
+    # 持续速度相同时优先选择计入首字节后更快的节点，保留 CSV 单位。
+    $dual[0].Sustained = 8
+    $dual[0].TotalSpeed = 2.5
+    $dual | Export-Csv $inputFile -NoTypeInformation
+    & $rank -Report $inputFile -OutputPath $outputFile -MinCount 2 -MinSpeed 5
+    $list = @(Import-Csv $outputFile)
+    if ($list.Count -ne 2 -or $list[0].'IP 地址' -ne $dual[3].IP -or [double]$list[0].'下载速度(MB/s)' -ne 8) {
+        throw '全程速度排序或抖动拦截错误'
+    }
+    $dual[0].Warm = 301
+    $dual | Export-Csv $inputFile -NoTypeInformation
+    & $rank -Report $inputFile -OutputPath $outputFile -MinCount 1 -MinSpeed 5 -MaxWarmLatency 300
+    if (@(Import-Csv $outputFile).Count -ne 1) { throw '低延迟门槛未生效' }
     'PASS'
 }
 finally {

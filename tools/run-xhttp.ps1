@@ -22,11 +22,22 @@ if (-not $PSBoundParameters.ContainsKey('DailyBytes') -and $env:XHTTP_DAILY_BUDG
 }
 
 . (Join-Path $PSScriptRoot 'xhttp-common.ps1')
+. "$PSScriptRoot/xhttp-stability.ps1"
 $StateDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($StateDir)
 [void][IO.Directory]::CreateDirectory($StateDir)
 
 $lock = [IO.File]::Open((Join-Path $StateDir 'xhttp.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
 try {
+    $sample = @{
+        Directory = Join-Path $StateDir 'stability'
+        At = [datetime]::UtcNow
+        MinSpeed = $MinSpeed
+    }
+    $ranking = @{
+        SampleDir = $sample.Directory
+        MinSpeed = $MinSpeed
+        MaxWarmLatency = 300
+    }
     $pool = Join-Path $StateDir 'pool.csv'
     $history = Join-Path $StateDir 'history.csv'
     $mapPath = Join-Path $StateDir 'colo-map.csv'
@@ -126,6 +137,7 @@ try {
         $actual = [long](($results | Measure-Object Payload -Sum).Sum)
         Save-XhttpFile -Path $budgetFile -Lines @([string]($used + $actual))
         Save-XhttpFile -Path $recent -Lines ($results | ConvertTo-Csv -NoTypeInformation)
+        Save-XhttpSample @sample -Rows $results
         $updatedMap = @(Merge-ColoMapRows -ExistingRows $mapRows -FreshCensusRows @() -ProbeReportRows $results -NowUtc ([DateTime]::UtcNow))
         if ($updatedMap.Count -gt 0) {
             Save-XhttpFile -Path $mapPath -Lines ($updatedMap | ConvertTo-Csv -NoTypeInformation)
@@ -133,7 +145,7 @@ try {
 
         # 重新启动探测进程，防止短时间内的高速结果直接取代上期稳定节点。
         $shortlist = Join-Path $StateDir 'shortlist.csv'
-        & "$PSScriptRoot/rank-xhttp.ps1" -Report $report -OutputPath $shortlist -MinCount 1 -MinSpeed $MinSpeed
+        & "$PSScriptRoot/rank-xhttp.ps1" @ranking -Report $report -OutputPath $shortlist -MinCount 1
         $freshRows = @(Import-Csv -LiteralPath $shortlist -Encoding UTF8)
         $incumbents = if (Test-Path -LiteralPath $CsvPath) { @(Import-Csv -LiteralPath $CsvPath -Encoding UTF8) } else { @() }
         $runoff = @(New-XhttpRunoffPool -Challengers $freshRows -Incumbents $incumbents)
@@ -154,7 +166,10 @@ try {
         Save-XhttpFile -Path $budgetFile -Lines @([string]($used + $actual))
     }
 
-    & "$PSScriptRoot/rank-xhttp.ps1" -Report $report -OutputPath $CsvPath -History $history -MinCount $MinCount -Light:$light -MinSpeed $MinSpeed
+    # 同一次任务的初筛和复核只算一次，第二次写入原子替换初筛快照。
+    $samples = if ($light) { Import-Csv -LiteralPath $report -Encoding UTF8 } else { $results + $verified }
+    Save-XhttpSample @sample -Rows $samples
+    & "$PSScriptRoot/rank-xhttp.ps1" @ranking -Report $report -OutputPath $CsvPath -History $history -MinCount $MinCount -Light:$light
     Remove-Item -LiteralPath $stale -Force -ErrorAction SilentlyContinue
 
     # 滚动清理旧探测报告，最多保留最近 30 份。

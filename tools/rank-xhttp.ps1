@@ -2,6 +2,7 @@
     [Parameter(Mandatory)][string]$Report,
     [Parameter(Mandatory)][string]$OutputPath,
     [string]$History,
+    [string]$SampleDir,
     [ValidateRange(1, 30)][int]$Top = 30,
     [int]$MinCount = 3,
     [switch]$Light,
@@ -10,6 +11,9 @@
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'xhttp-common.ps1')
+
+. "$PSScriptRoot/xhttp-stability.ps1"
+$stability = Get-XhttpStability -Directory $SampleDir -MaxWarmLatency $MaxWarmLatency
 
 $inv = [Globalization.CultureInfo]::InvariantCulture
 function To-Double($val, [double]$fallback = 0.0) {
@@ -42,7 +46,7 @@ $ranked = foreach ($row in @(Import-Csv -LiteralPath $Report -Encoding UTF8)) {
     if ($warm -le 0 -or ![double]::IsFinite($warm) -or $warm -gt $MaxWarmLatency) { continue }
 
     $jitter = To-Double $row.Jitter 0
-    if ($cold -gt 1500 -or $jitter -gt 350 -or $ok -ne $n) { continue }
+    if ($cold -gt 1500 -or $jitter -gt [math]::Min(350.0, $warm) -or $ok -ne $n) { continue }
     $prior = if ($past.ContainsKey($ip)) { $past[$ip] } else { $null }
     $downloads = [int](To-Double $row.Downloads 0)
     $sustained = 0.0
@@ -79,8 +83,19 @@ $ranked = foreach ($row in @(Import-Csv -LiteralPath $Report -Encoding UTF8)) {
     else { 0.5 }
     $nextHist = if ($prior) { 0.6 * $success + 0.4 * $priorStab } else { $success }
 
-    $score = Get-XhttpScore -WarmLatency $warm -ColdLatency $cold -Jitter $jitter `
-        -SuccessRate $success -HistoryStability $priorStab -SustainedSpeed $sustained -WorstSpeed $worst
+    # 计入请求等待时间，旧版报告缺少全程速度时沿用持续速度。
+    $source = if ($Light) { $prior } else { $row }
+    $totalSpeed = To-Double $source.TotalSpeed $sustained
+    if (![double]::IsFinite($totalSpeed) -or $totalSpeed -le 0) { continue }
+    $track = $stability[$ip]
+    if ($track -and $track.Reject) { continue }
+    # 历史只用于降权，不能把本轮慢节点抬高，也不修改对外展示的实测延迟。
+    $ratedWarm = if ($track) { [math]::Max($warm, $track.Median) } else { $warm }
+    # 历史项按独立达标时段逐步给分，不额外增加总分或改变入选比例。
+    if ($track) { $priorStab = [math]::Min($nextHist, 0.25 * (1 + $track.PassedRuns)) }
+    $score = Get-XhttpScore -WarmLatency $ratedWarm -ColdLatency $cold -Jitter $jitter `
+        -SuccessRate $success -HistoryStability $priorStab -SustainedSpeed ([math]::Min($sustained, $totalSpeed)) -WorstSpeed $worst
+    if ($track) { $score = [math]::Round($score - $track.Penalty, 3) }
     if ($score -le 0) { continue }
 
     [pscustomobject]@{
@@ -88,6 +103,7 @@ $ranked = foreach ($row in @(Import-Csv -LiteralPath $Report -Encoding UTF8)) {
         Region         = $region
         Speed          = [math]::Round($sustained, 3)
         Sustained      = [math]::Round($sustained, 3)
+        TotalSpeed     = [math]::Round($totalSpeed, 3)
         Worst          = [math]::Round($worst, 3)
         Latency        = [math]::Round($warm, 2)
         Cold           = [math]::Round($cold, 2)
