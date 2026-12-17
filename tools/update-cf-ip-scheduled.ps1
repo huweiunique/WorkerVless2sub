@@ -13,6 +13,8 @@ param(
     [ValidateRange(1, 2147483)]
     [int]$GitNetworkTimeoutSeconds = 90,
 
+    [switch]$Xhttp,
+    [string]$LogDir = '',
     [string]$CloudflareST = '',
     [Alias('Top')]
     [int]$MaxNodes = 0,
@@ -209,8 +211,13 @@ function Merge-PendingResults {
         Invoke-RepositoryGit @('cat-file', 'blob', "${Head}:$resultName") -OutputPath $localCsv
         Invoke-RepositoryGit @('cat-file', 'blob', "${Upstream}:$resultName") -OutputPath $remoteCsv
 
-        & $measureScript -MergeOnly -CsvPath $mergedCsv -LocalCsvPath $localCsv -RemoteCsvPath $remoteCsv `
-            -MaxNodes $MaxNodes -MaxLatency $MaxLatency -MinSpeed $MinSpeed -MinCount $MinCount
+        if ($Xhttp) {
+            # 保留本轮真实链路排名，不能与边缘缓存速度混排。
+            Copy-Item -LiteralPath $localCsv -Destination $mergedCsv
+        } else {
+            & $measureScript -MergeOnly -CsvPath $mergedCsv -LocalCsvPath $localCsv -RemoteCsvPath $remoteCsv `
+                -MaxNodes $MaxNodes -MaxLatency $MaxLatency -MinSpeed $MinSpeed -MinCount $MinCount
+        }
 
         [IO.File]::WriteAllLines($mergeRecord, [string[]]@($Head, $Upstream))
         Invoke-RepositoryGit @('merge', '--no-commit', '--no-ff', '-s', 'ours', $Upstream) | Out-Null
@@ -263,7 +270,7 @@ function Push-Results {
 
 $logRoot = $env:LOCALAPPDATA
 if ([string]::IsNullOrWhiteSpace($logRoot)) { $logRoot = [IO.Path]::GetTempPath() }
-$logDir = Join-Path $logRoot 'WorkerVless2sub\cfst-logs'
+if (!$LogDir) { $logDir = Join-Path $logRoot 'WorkerVless2sub\cfst-logs' }
 [void][IO.Directory]::CreateDirectory($logDir)
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $logPath = Join-Path $logDir "$stamp-$([guid]::NewGuid().ToString('N')).log"
@@ -376,7 +383,14 @@ try {
         MinSpeed = $MinSpeed
         MinCount = $MinCount
     }
-    & $measureScript @measure
+    if ($Xhttp) {
+        $measure.Remove('MeasureOnly')
+        if (-not $PSBoundParameters.ContainsKey('MaxLatency')) { $measure.MaxLatency = 400 }
+        if (!$MaxNodes) { $measure.MaxNodes = 60 }
+        & "$PSScriptRoot/run-xhttp.ps1" @measure -StateDir $logDir
+    } else {
+        & $measureScript @measure
+    }
 
     if ($Publish) {
         Save-PendingResult

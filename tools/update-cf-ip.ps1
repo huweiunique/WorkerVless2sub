@@ -12,7 +12,11 @@
     [string]$LocalCsvPath,
     [string]$RemoteCsvPath,
     [ValidateRange(1, 2147483)]
-    [int]$CfstTimeoutSeconds = 1800
+    [int]$CfstTimeoutSeconds = 1800,
+    [switch]$Census,
+    [string]$IpListFile = "",
+    [ValidateRange(1, 256)]
+    [int]$CensusThreads = 128
 )
 
 $ErrorActionPreference = "Stop"
@@ -196,6 +200,10 @@ if ($PSBoundParameters.ContainsKey('CsvPath')) {
 }
 $maxNodes = Resolve-MaxNodes -Requested $MaxNodes
 
+if ($Census -and (-not $MeasureOnly -or -not $CsvPath -or $MergeOnly)) {
+    throw '地区普查需要独立的测速输出文件。'
+}
+
 if ($MergeOnly) {
     if ($MeasureOnly -or -not $CsvPath -or -not $LocalCsvPath -or -not $RemoteCsvPath) {
         throw '-MergeOnly 需要指定 -CsvPath、-LocalCsvPath 和 -RemoteCsvPath。'
@@ -260,7 +268,8 @@ try {
         Write-Host "测速（$Label）..."
         if ($MeasureOnly) {
             Wait-CfstPortHeadroom
-            $Arguments += @('-n', '64')
+            $threads = if ($Census) { "$CensusThreads" } else { '64' }
+            $Arguments += @('-n', $threads)
             $startInfo = New-Object Diagnostics.ProcessStartInfo
             $startInfo.FileName = $CloudflareST
             $startInfo.WorkingDirectory = $cfstDir
@@ -339,6 +348,21 @@ try {
         finally {
             Pop-Location
         }
+    }
+
+    if ($Census) {
+        $censusArgs = @(
+            '-httping', '-httping-code', '200', '-dd', '-url', $TestUrl,
+            '-tl', "$MaxLatency", '-tlr', '0', '-p', '0', '-o', $workNewCsv
+        )
+        if (-not [string]::IsNullOrWhiteSpace($IpListFile)) {
+            $censusArgs += @('-f', $IpListFile)
+        }
+        Invoke-Cfst -Label '地区普查' -Arguments $censusArgs
+        if (Test-Path -LiteralPath $workNewCsv) {
+            Import-Csv -LiteralPath $workNewCsv
+        }
+        return
     }
 
     $httpingArgs = @()

@@ -1162,6 +1162,7 @@ function parseCloudflareSpeedTestCsv(text, top, minSpeed) {
 	const header = parseRow(lines[0]);
 	const ipIndex = header.findIndex(x => /^(IP 地址|IP|地址)$/i.test(x) || x.toUpperCase().includes('IP'));
 	const latencyIndex = header.findIndex(x => x.includes('平均延迟') || /latency/i.test(x));
+	const ranked = header.includes('综合评分');
 	const speedIndex = header.findIndex(x => x.includes('下载速度') || /speed/i.test(x));
 	const regionIndex = header.findIndex(x => x.includes('地区码') || /region|colo|location/i.test(x));
 
@@ -1175,7 +1176,7 @@ function parseCloudflareSpeedTestCsv(text, top, minSpeed) {
 		const region = regionIndex >= 0 ? columns[regionIndex] : '';
 		return { ip, speed, latency, region, order: index };
 	}).filter(row => row.ip && Number.isFinite(row.speed) && row.speed >= minSpeed)
-	  .sort((a, b) => (b.speed - a.speed) || (a.order - b.order))
+	  .sort((a, b) => ranked ? a.order - b.order : (b.speed - a.speed) || (a.order - b.order))
 	  .slice(0, top);
 }
 

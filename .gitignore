@@ -1,0 +1,5 @@
+*.dpapi
+*.cms
+cfst-logs/
+tools/xray.exe
+tools/Xray-*.zip

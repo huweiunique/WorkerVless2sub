@@ -253,3 +253,12 @@ test('通用订阅 Clash/Mihomo 转换默认启用 udp=true，保留 XHTTP 参�
     globalThis.fetch = originalFetch;
   }
 });
+
+test('增强 CSV 保留综合排名，标准 CSV 仍按速度排序，过滤后再截断', async () => {
+  const { parseCloudflareSpeedTestCsv: parse } = await import(
+    'data:text/javascript;base64,' + Buffer.from(source + '\nexport { parseCloudflareSpeedTestCsv };').toString('base64')
+  );
+  const rows = ['IP 地址,下载速度(MB/s),综合评分', '192.0.2.1,0.5,90', '192.0.2.2,5,80', '192.0.2.3,8,70'];
+  assert.equal(parse(rows.join('\n'), 1, 1)[0].ip, '192.0.2.2');
+  assert.equal(parse(rows.map(row => row.split(',').slice(0, 2).join(',')).join('\n'), 1, 1)[0].ip, '192.0.2.3');
+});
