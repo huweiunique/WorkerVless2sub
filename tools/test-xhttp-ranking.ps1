@@ -308,6 +308,40 @@ IP,Region,Order,Rounds,OK,Downloads,Attempts,Latency,Cold,Warm,Jitter,Speed,Tota
     $dual | Export-Csv $inputFile -NoTypeInformation
     & $rank -Report $inputFile -OutputPath $outputFile -MinCount 1 -MinSpeed 5 -MaxWarmLatency 300
     if (@(Import-Csv $outputFile).Count -ne 1) { throw '低延迟门槛未生效' }
+    # 先保留网段覆盖，再给同段第 3、4 个合格节点机会。不引入第 5 个。
+    $cluster = @(1..6 | ForEach-Object {
+        [pscustomobject]@{ IP="104.16.1.$_"; Region='NRT'; Rounds=3; OK=3; Downloads=3
+            Cold=500; Warm=150+$_; Jitter=10; Sustained=7; Worst=6 }
+    })
+    ($cluster + $quality[1..2] + $weak) | Export-Csv $inputFile -NoTypeInformation
+    & $rank -Report $inputFile -OutputPath $outputFile -MinSpeed 5
+    $chosen = @(Import-Csv $outputFile)
+    if ($chosen.Count -ne 6 -or @($chosen | Where-Object { $_.'IP 地址' -like '104.16.1.*' }).Count -ne 4) {
+        throw '同段合格节点未按 4 个封顶'
+    }
+    & $rank -Report $inputFile -OutputPath $outputFile -MinSpeed 5 -Top 4
+    if (@(Import-Csv $outputFile | Where-Object { $_.'IP 地址' -like '104.16.1.*' }).Count -ne 2) { throw '未先分散网段' }
+
+    $archive = Join-Path $dir 'weekly.csv'
+    Save-XhttpArchive -Path $archive -Winners $chosen -Now $now.AddDays(-8)
+    Save-XhttpArchive -Path $archive -Winners $chosen[0..1] -Now $now.AddDays(-6)
+    Save-XhttpArchive -Path $archive -Winners $chosen[0..0] -Now $now
+    $saved = @(Get-XhttpArchive -Path $archive -Now $now)
+    if ($saved.Count -ne 2 -or @(Get-XhttpArchive -Path $archive -Now $now.AddDays(2)).Count -ne 1) { throw '历史过期或去重异常' }
+    $many = @(1..160 | ForEach-Object { [pscustomobject]@{IP="104.17.$_.1"; Subnet="104.17.$_"; Region='LAX'; Latency=100} })
+    $pool = @(New-XhttpPool -Map $many -Count 120 -ArchiveRows $saved)
+    if ($pool.Count -ne 120 -or ($pool.'IP 地址' | Sort-Object -Unique).Count -ne 120 -or
+        $saved[0].IP -notin $pool.'IP 地址') { throw '候选数量、历史回选或去重错误' }
+    # 有效旧名单必须重新过筛。轻量刷新不能延长下载成绩有效期。
+    $record = Join-Path $dir 'winners.csv'
+    & $rank -Report $inputFile -OutputPath $outputFile -History $history -MinSpeed 5 -ArchivePath $record
+    $winners = @(Get-XhttpArchive -Path $record -Now ([datetime]::UtcNow))
+    if ($winners.Count -ne 6 -or $weak.IP -in $winners.IP) { throw '未入榜节点写入历史库' }
+    $recordHash = (Get-FileHash $record).Hash
+    & $rank -Report $inputFile -OutputPath $outputFile -History $history -Light -MinSpeed 5 -ArchivePath $record
+    if ((Get-FileHash $record).Hash -ne $recordHash) { throw '轻量刷新重置了历史有效期' }
+    $pool = @(New-XhttpPool -Map $many -HistoryRows $saved -Count 120 -ArchiveRows $saved)
+    if (@($pool | Where-Object { $_.'IP 地址' -in $saved.IP }).Count -ne 0) { throw '历史回选挤占已复测节点名额' }
     'PASS'
 }
 finally {

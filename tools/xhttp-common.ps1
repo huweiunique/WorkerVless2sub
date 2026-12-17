@@ -185,8 +185,35 @@ function Select-XhttpFinalists {
     }
 }
 
+# 历史名单只提供复测资格。按各 IP 上次入榜时间过期，读取不会续期。
+function Get-XhttpArchive {
+    param([string]$Path, [datetime]$Now)
+    if (!(Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    $cutoff = $Now.AddDays(-7)
+    foreach ($row in (Import-Csv -LiteralPath $Path -Encoding UTF8)) {
+        $at = [datetime]::MinValue
+        if ([datetime]::TryParseExact($row.VerifiedUtc, 'o', [cultureinfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::RoundtripKind, [ref]$at) -and
+            $at -gt $cutoff -and $at -le $Now -and (Test-CloudflareIpv4 -Ip $row.IP) -and
+            $row.Region -cmatch '^[A-Z]{0,3}$') { $row }
+    }
+}
+
+function Save-XhttpArchive {
+    param([string]$Path, [object[]]$Winners, [datetime]$Now)
+    $index = @{}
+    foreach ($row in (Get-XhttpArchive -Path $Path -Now $Now)) { $index[$row.IP] = $row }
+    foreach ($winner in $Winners) {
+        $ip = $winner.'IP 地址'
+        if (Test-CloudflareIpv4 -Ip $ip) {
+            $index[$ip] = [pscustomobject]@{ IP=$ip; Region=$winner.'地区码'; VerifiedUtc=$Now.ToString('o') }
+        }
+    }
+    Save-XhttpFile -Path $Path -Lines ($index.Values | Sort-Object IP | ConvertTo-Csv -NoTypeInformation)
+}
+
 function New-XhttpPool {
-    param([object[]]$Map, [object[]]$HistoryRows, [object[]]$LastReport, [int]$Count)
+    param([object[]]$Map, [object[]]$HistoryRows, [object[]]$LastReport, [int]$Count, [object[]]$ArchiveRows)
     $weights = @{}
     foreach ($group in @($LastReport | Where-Object { [int]$_.Attempts -gt 0 } | Group-Object Region)) {
         $wins = [double](($group.Group | Measure-Object Downloads -Sum).Sum)
@@ -215,7 +242,21 @@ function New-XhttpPool {
         }
     }
 
+    # 最多拿十分之一名额复测近期落榜节点，排除本来就会优先探测的上轮节点。
     $unique = @{}
+    $reserve = [int][math]::Floor($Count / 10)
+    if ($reserve -gt 0 -and $ArchiveRows) {
+        $knownIps = @($HistoryRows | ForEach-Object { if ($_) { $_.IP } })
+        $returning = @($ArchiveRows | Where-Object { $_.IP -notin $knownIps } | Get-Random -Count $reserve)
+        foreach ($row in $returning) {
+            $unique[$row.IP] = $true
+            $region = $row.Region
+            $prefix = $row.IP -replace '\.\d+$', ''
+            if ($known.ContainsKey($prefix)) { $region = $known[$prefix].Region }
+            [pscustomobject]@{ 'IP 地址'=$row.IP; '地区码'=$region; Region=$region; Weight=0.5 }
+        }
+        $Count -= $returning.Count
+    }
     $options = foreach ($old in @($HistoryRows | Select-Object -First 30)) {
         if (!$old -or !$old.IP) { continue }
         $prefix = "$($old.IP)" -replace '\.\d+$', ''

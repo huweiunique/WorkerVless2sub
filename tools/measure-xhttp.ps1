@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)][string]$Pool,
     [Parameter(Mandatory)][string]$Report,
     [string]$PrivateFile = "$env:ProgramData\WorkerVless2sub-Private\probe.dpapi",
-    [ValidateRange(1, 80)][int]$Limit = 60,
+    [ValidateRange(1, 120)][int]$Limit = 120,
     [ValidateRange(1, 60)][int]$Finalists = 40,
     [ValidateRange(1, 5)][int]$Rounds = 3,
     [ValidateRange(0, 50000000)][long]$Bytes = 15000000,
@@ -15,7 +15,8 @@ param(
         'https://hil-speed.hetzner.com/100MB.bin',
         'https://ash-speed.hetzner.com/100MB.bin',
         'https://speed.cloudflare.com/__down?bytes={bytes}'
-    )
+    ),
+    [double]$MaxWarmLatency = 450
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -188,7 +189,14 @@ try {
 
     # 阶段 2B：只有双请求全部成功才可能入榜，避免给已淘汰节点分配下载名额。
     $eligible = @(
-        $rows | Where-Object { $_.WarmTimes.Count -eq $Rounds } |
+        $rows | Where-Object {
+            if ($_.WarmTimes.Count -ne $Rounds) { return $false }
+            $warm = Get-XhttpMedian $_.WarmTimes.ToArray()
+            $cold = Get-XhttpMedian $_.ColdTimes.ToArray()
+            $range = $_.WarmTimes | Measure-Object -Minimum -Maximum
+            $warm -gt 0 -and $warm -le $MaxWarmLatency -and $cold -le 1500 -and
+                ($range.Maximum - $range.Minimum) -le [math]::Min(350.0, $warm)
+        } |
             Sort-Object { 0.65 * (Get-XhttpMedian $_.WarmTimes.ToArray()) + 0.35 * (Get-XhttpMedian $_.ColdTimes.ToArray()) }
     )
     $selectedFinalists = @(Select-XhttpFinalists -Candidates $eligible -Count $Finalists)

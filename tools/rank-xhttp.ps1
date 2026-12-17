@@ -7,7 +7,8 @@
     [int]$MinCount = 3,
     [switch]$Light,
     [double]$MinSpeed = 0.4,
-    [double]$MaxWarmLatency = 450
+    [double]$MaxWarmLatency = 450,
+    [string]$ArchivePath
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'xhttp-common.ps1')
@@ -127,12 +128,13 @@ $regionCap = [int][math]::Ceiling($Top / 2.0)
 $chosen = [Collections.Generic.List[object]]::new()
 $chosenIps = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 
-# 两轮使用相同分数线。先分散地区，再按分数选取其余合格节点。
+# 两轮使用相同分数线。先分散地区和网段，再按原分数线放宽到同段 4 个。
 foreach ($preferDiversity in $true, $false) {
+    $subnetCap = if ($preferDiversity) { 2 } else { 4 }
     foreach ($item in $sorted) {
         if ($chosen.Count -ge $Top -or $item.Score -lt 0.72 * $bestScore) { break }
         if ($chosenIps.Contains($item.IP)) { continue }
-        if (@($chosen | Where-Object { $_.Subnet -eq $item.Subnet }).Count -ge 2) { continue }
+        if (@($chosen | Where-Object { $_.Subnet -eq $item.Subnet }).Count -ge $subnetCap) { continue }
         if ($preferDiversity -and @($chosen | Where-Object { $_.Region -eq $item.Region }).Count -ge $regionCap) { continue }
         $chosen.Add($item)
         [void]$chosenIps.Add($item.IP)
@@ -157,6 +159,9 @@ $export = foreach ($item in ($chosen | Sort-Object @{ Expression = 'Score'; Desc
 }
 
 # 先写历史再原子替换榜单，避免历史写入失败污染已发布结果。
+if ($ArchivePath -and !$Light) {
+    Save-XhttpArchive -Path $ArchivePath -Winners $export -Now ([datetime]::UtcNow)
+}
 if ($History -and !$Light) {
     Save-XhttpFile -Path $History -Lines ($sorted | ConvertTo-Csv -NoTypeInformation)
 }

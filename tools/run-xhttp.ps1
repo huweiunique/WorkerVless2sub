@@ -5,7 +5,7 @@ param(
     [ValidateSet('Full', 'Refresh', 'Light')][string]$Mode,
     [string]$CloudflareST = '',
     [int]$MinCount = 3,
-    [int]$MaxNodes = 60,
+    [int]$MaxNodes = 120,
     [double]$MaxLatency = 400,
     [double]$MinSpeed = 5,
     [ValidateRange(1, 720)][int]$MapHours = 48,
@@ -39,6 +39,7 @@ try {
         MaxWarmLatency = 300
     }
     $pool = Join-Path $StateDir 'pool.csv'
+    $archive = Join-Path $StateDir 'weekly.csv'
     $history = Join-Path $StateDir 'history.csv'
     $mapPath = Join-Path $StateDir 'colo-map.csv'
     $recent = Join-Path $StateDir 'last-download.csv'
@@ -121,7 +122,8 @@ try {
 
         $past = if (Test-FreshFile -Path $history -Hours 36) { @(Import-Csv -LiteralPath $history -Encoding UTF8) } else { @() }
         $last = if (Test-FreshFile -Path $recent -Hours 36) { @(Import-Csv -LiteralPath $recent -Encoding UTF8) } else { @() }
-        $candidates = @(New-XhttpPool -Map $mapRows -HistoryRows $past -LastReport $last -Count ([math]::Min(60, $MaxNodes)))
+        $returning = @(Get-XhttpArchive -Path $archive -Now $sample.At)
+        $candidates = @(New-XhttpPool -Map $mapRows -HistoryRows $past -LastReport $last -ArchiveRows $returning -Count ([math]::Min(120, $MaxNodes)))
         if ($candidates.Count -lt $MinCount) { throw '候选不足' }
         Save-XhttpFile -Path $pool -Lines ($candidates | ConvertTo-Csv -NoTypeInformation)
         $inputFile = $pool
@@ -130,7 +132,7 @@ try {
         }
     }
 
-    & "$PSScriptRoot/measure-xhttp.ps1" -Pool $inputFile -Report $report -Bytes $size -DownloadWindowSeconds $windowSec -Finalists ([math]::Max(1, $slots))
+    & "$PSScriptRoot/measure-xhttp.ps1" -Pool $inputFile -Report $report -MaxWarmLatency $ranking.MaxWarmLatency -Bytes $size -DownloadWindowSeconds $windowSec -Finalists ([math]::Max(1, $slots))
 
     if (!$light) {
         $results = @(Import-Csv -LiteralPath $report -Encoding UTF8)
@@ -160,7 +162,7 @@ try {
         $runoffPath = Join-Path $StateDir 'runoff.csv'
         Save-XhttpFile -Path $runoffPath -Lines ($runoff | ConvertTo-Csv -NoTypeInformation)
         $report = Join-Path $StateDir ('probe-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fffffff') + '.csv')
-        & "$PSScriptRoot/measure-xhttp.ps1" -Pool $runoffPath -Report $report -Bytes $size -DownloadWindowSeconds $windowSec -Finalists $runoff.Count
+        & "$PSScriptRoot/measure-xhttp.ps1" -Pool $runoffPath -Report $report -MaxWarmLatency $ranking.MaxWarmLatency -Bytes $size -DownloadWindowSeconds $windowSec -Finalists $runoff.Count
         $verified = @(Import-Csv -LiteralPath $report -Encoding UTF8)
         $actual = [long](($verified | Measure-Object Payload -Sum).Sum)
         Save-XhttpFile -Path $budgetFile -Lines @([string]($used + $actual))
@@ -169,7 +171,7 @@ try {
     # 同一次任务的初筛和复核只算一次，第二次写入原子替换初筛快照。
     $samples = if ($light) { Import-Csv -LiteralPath $report -Encoding UTF8 } else { $results + $verified }
     Save-XhttpSample @sample -Rows $samples
-    & "$PSScriptRoot/rank-xhttp.ps1" @ranking -Report $report -OutputPath $CsvPath -History $history -MinCount $MinCount -Light:$light
+    & "$PSScriptRoot/rank-xhttp.ps1" @ranking -Report $report -OutputPath $CsvPath -History $history -MinCount $MinCount -Light:$light -ArchivePath $archive
     Remove-Item -LiteralPath $stale -Force -ErrorAction SilentlyContinue
 
     # 滚动清理旧探测报告，最多保留最近 30 份。
