@@ -68,8 +68,71 @@ function New-ProbeListener {
     return $listener
 }
 
+function Wait-XhttpPortHeadroom {
+    param([scriptblock]$ReadPorts, [scriptblock]$Sleep = { param($seconds) Start-Sleep -Seconds $seconds })
+    $result = [pscustomobject]@{ Checked=$false; Free=$null; Total=$null; Degraded=$false }
+    if (!$ReadPorts) {
+        if ($env:OS -ne 'Windows_NT') { return $result }
+        $ReadPorts = {
+            $setting = Get-NetTCPSetting -SettingName Internet -ErrorAction Stop
+            $first = [int]$setting.DynamicPortRangeStartPort
+            $total = [int]$setting.DynamicPortRangeNumberOfPorts
+            if ($first -lt 1 -or $total -lt 1) { throw '动态端口范围无效' }
+            $used = @(Get-NetTCPConnection -ErrorAction Stop |
+                Where-Object { $_.LocalPort -ge $first -and $_.LocalPort -lt ($first + $total) } |
+                Select-Object -ExpandProperty LocalPort -Unique).Count
+            @{ Free=$total - $used; Total=$total }
+        }
+    }
+    for ($check = 1; $check -le 5; $check++) {
+        try {
+            $ports = & $ReadPorts
+            if ($ports.Total -lt 1 -or $null -eq $ports.Free) { throw '动态端口数据无效' }
+        }
+        catch {
+            $result.Degraded = $true
+            return $result
+        }
+        if ($ports.Free -ge [math]::Ceiling($ports.Total / 4)) {
+            $result.Checked = $true
+            $result.Free = $ports.Free
+            $result.Total = $ports.Total
+            return $result
+        }
+        if ($check -lt 5) { & $Sleep 15 }
+    }
+    throw [TimeoutException]::new("等待 60 秒后动态端口余量仍仅 $($ports.Free)/$($ports.Total)，停止探测")
+}
+
+function Test-XhttpBatchAnomaly {
+    param([object[]]$Rows, [int]$MinSamples = 10, [double]$MinFullPassRate = 0.10)
+    if (!$Rows.Count -or $Rows.Count -lt $MinSamples) { return $false }
+    $full = @($Rows | Where-Object { [int]$_.Rounds -ge 1 -and [int]$_.OK -eq [int]$_.Rounds }).Count
+    return ($full / $Rows.Count) -lt $MinFullPassRate
+}
+
+function Test-XhttpLatencyQualified {
+    param($Row, [double]$MaxWarmLatency)
+    $warm = [double]$Row.Warm
+    $cold = [double]$Row.Cold
+    $jitter = [double]$Row.Jitter
+    return [int]$Row.Rounds -ge 1 -and [int]$Row.OK -eq [int]$Row.Rounds -and
+        [double]::IsFinite($warm) -and $warm -gt 0 -and $warm -le $MaxWarmLatency -and
+        [double]::IsFinite($cold) -and $cold -gt 0 -and $cold -le 1500 -and
+        [double]::IsFinite($jitter) -and $jitter -le [math]::Min(350.0, $warm)
+}
+
+function Test-XhttpDownloadQualified {
+    param($Row, [double]$MinSpeed)
+    $sustained = if ("$($Row.Sustained)" -ne '') { [double]$Row.Sustained } else { [double]$Row.Speed }
+    $worst = if ("$($Row.Worst)" -ne '') { [double]$Row.Worst } else { $sustained }
+    return [int]$Row.Rounds -gt 0 -and [int]$Row.Downloads -ge [math]::Ceiling(2.0 * $Row.Rounds / 3.0) -and
+        [double]::IsFinite($sustained) -and $sustained -ge $MinSpeed -and
+        [double]::IsFinite($worst) -and $worst -ge $MinSpeed / 2.0
+}
+
 function Test-ColoMapFresh {
-    param([object[]]$Rows, [double]$TtlHours = 48, [DateTime]$NowUtc = [DateTime]::UtcNow)
+    param([object[]]$Rows, [double]$TtlHours = 47, [DateTime]$NowUtc = [DateTime]::UtcNow)
     if (!$Rows -or $Rows.Count -eq 0) { return $false }
     $cutoff = $NowUtc.AddHours(-$TtlHours)
     $latestCensus = [DateTime]::MinValue
@@ -92,36 +155,35 @@ function Merge-ColoMapRows {
     $stamp = $NowUtc.ToString('o')
     $probeCutoff = $NowUtc.AddHours(-168)
 
-    if ($FreshCensusRows -and $FreshCensusRows.Count -gt 0) {
-        foreach ($row in $FreshCensusRows) {
-            if ($row -and $row.IP) { $byIp[$row.IP] = $row }
-        }
-        foreach ($old in @($ExistingRows)) {
-            if (!$old -or !$old.IP -or $byIp.Contains($old.IP)) { continue }
-            $src = if ($old.PSObject.Properties['Source']) { "$($old.Source)" } else { 'census' }
-            if ($src -eq 'census') { continue }
-            $dt = [DateTime]::MinValue
-            if ($old.PSObject.Properties['UpdatedUtc'] -and
-                [DateTime]::TryParse("$($old.UpdatedUtc)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$dt) -and
-                $dt.ToUniversalTime() -gt $probeCutoff) {
-                $byIp[$old.IP] = $old
-            }
-        }
+    foreach ($row in $FreshCensusRows) {
+        if ($row.IP) { $byIp[$row.IP] = $row }
     }
-    else {
-        foreach ($old in @($ExistingRows)) {
-            if ($old -and $old.IP) { $byIp[$old.IP] = $old }
+    foreach ($old in $ExistingRows) {
+        if (!$old.IP -or $byIp.Contains($old.IP)) { continue }
+        if ($old.Source -ne 'probe') {
+            if (!$FreshCensusRows.Count) { $byIp[$old.IP] = $old }
+            continue
+        }
+        $dt = [DateTime]::MinValue
+        $lat = 0.0
+        if ([double]::TryParse($old.Latency, [Globalization.NumberStyles]::Float, [cultureinfo]::InvariantCulture, [ref]$lat) -and
+            [double]::IsFinite($lat) -and $lat -gt 0 -and
+            [DateTime]::TryParse("$($old.UpdatedUtc)", [cultureinfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$dt) -and
+            $dt.ToUniversalTime() -ge $probeCutoff) {
+            $byIp[$old.IP] = $old
         }
     }
 
-    foreach ($r in @($ProbeReportRows)) {
-        if (!$r -or !$r.IP) { continue }
+    foreach ($r in $ProbeReportRows) {
+        if ([int]$r.Rounds -lt 1 -or [int]$r.OK -ne [int]$r.Rounds) { continue }
         $ip = "$($r.IP)".Trim()
-        $reg = if ($r.PSObject.Properties['Region']) { "$($r.Region)".Trim().ToUpperInvariant() } else { '' }
-        if ($reg -notmatch '^[A-Z]{3}$' -or $ip -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { continue }
-        if ($byIp.Contains($ip)) { continue }
+        $reg = "$($r.Region)".Trim().ToUpperInvariant()
+        if ($reg -notmatch '^[A-Z]{3}$' -or !(Test-CloudflareIpv4 -Ip $ip)) { continue }
+        if ($byIp.Contains($ip) -and $byIp[$ip].Source -ne 'probe') { continue }
+        $value = if ("$($r.Warm)" -ne '') { $r.Warm } else { $r.Latency }
         $lat = 0.0
-        if ($r.PSObject.Properties['Latency']) { [void][double]::TryParse("$($r.Latency)", [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$lat) }
+        if (![double]::TryParse($value, [Globalization.NumberStyles]::Float, [cultureinfo]::InvariantCulture, [ref]$lat) -or
+            ![double]::IsFinite($lat) -or $lat -le 0) { continue }
         $byIp[$ip] = [pscustomobject]@{
             IP         = $ip
             Subnet     = ($ip -replace '\.\d+$', '')
@@ -135,29 +197,40 @@ function Merge-ColoMapRows {
 }
 
 function Get-RareColoExpansionIps {
-    param([object[]]$MapRows, [int]$RarePrefixLimit = 4, [int]$HostsPerPrefix = 4)
-    $existing = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($r in @($MapRows)) {
-        if ($r -and $r.IP) { [void]$existing.Add("$($r.IP)") }
+    param([object[]]$MapRows, [int]$RarePrefixLimit = 4, [int]$HostsPerPrefix = 4, [object[]]$ArchiveRows = @())
+    $existing = [Collections.Generic.HashSet[string]]::new()
+    $covered = @{}
+    $targets = [ordered]@{}
+    foreach ($row in $MapRows) {
+        [void]$existing.Add($row.IP)
+        $covered[$row.IP -replace '\.\d+$', ''] = $true
     }
-    $extra = [Collections.Generic.List[string]]::new()
-    foreach ($grp in @($MapRows | Group-Object Region)) {
+    foreach ($grp in ($MapRows | Group-Object Region)) {
         if ($grp.Name -notmatch '^[A-Z]{3}$') { continue }
         $prefixes = @($grp.Group | Select-Object -ExpandProperty Subnet -Unique)
-        if ($prefixes.Count -eq 0 -or $prefixes.Count -gt $RarePrefixLimit) { continue }
-        foreach ($prefix in $prefixes) {
-            $added = 0
-            for ($attempt = 0; $attempt -lt ($HostsPerPrefix * 6) -and $added -lt $HostsPerPrefix; $attempt++) {
-                $candidate = "$prefix.$(Get-Random -Minimum 2 -Maximum 254)"
-                if ($existing.Contains($candidate)) { continue }
-                if (!(Test-CloudflareIpv4 -Ip $candidate)) { continue }
-                [void]$existing.Add($candidate)
-                $extra.Add($candidate)
-                $added++
-            }
+        if ($prefixes.Count -gt $RarePrefixLimit) { continue }
+        foreach ($prefix in $prefixes) { $targets[$prefix] = @() }
+    }
+    foreach ($row in $ArchiveRows) {
+        if (!(Test-CloudflareIpv4 -Ip $row.IP)) { continue }
+        $prefix = $row.IP -replace '\.\d+$', ''
+        if ($covered.ContainsKey($prefix)) { continue }
+        if (!$targets.Contains($prefix)) { $targets[$prefix] = @() }
+        $targets[$prefix] += $row.IP
+    }
+    foreach ($prefix in $targets.Keys) {
+        $added = 0
+        foreach ($ip in $targets[$prefix]) {
+            if ($added -ge $HostsPerPrefix) { break }
+            if ($existing.Add($ip)) { $ip; $added++ }
+        }
+        if ($added -ge $HostsPerPrefix) { continue }
+        $hosts = 2..253 | Where-Object { !$existing.Contains("$prefix.$_") } | Get-Random -Count ($HostsPerPrefix - $added)
+        foreach ($number in $hosts) {
+            $ip = "$prefix.$number"
+            if (Test-CloudflareIpv4 -Ip $ip) { $ip }
         }
     }
-    return @($extra)
 }
 
 function Select-ByRegion {
@@ -213,12 +286,11 @@ function Save-XhttpArchive {
 }
 
 function New-XhttpPool {
-    param([object[]]$Map, [object[]]$HistoryRows, [object[]]$LastReport, [int]$Count, [object[]]$ArchiveRows)
+    param([object[]]$Map, [object[]]$HistoryRows, [object[]]$LastReport, [int]$Count, [object[]]$ArchiveRows, [double]$MinSpeed = 5)
     $weights = @{}
     foreach ($group in @($LastReport | Where-Object { [int]$_.Attempts -gt 0 } | Group-Object Region)) {
-        $wins = [double](($group.Group | Measure-Object Downloads -Sum).Sum)
-        $tries = [double](($group.Group | Measure-Object Attempts -Sum).Sum)
-        $dlRate = (1.0 + $wins) / (2.0 + $tries)
+        $qualified = @($group.Group | Where-Object { Test-XhttpDownloadQualified -Row $_ -MinSpeed $MinSpeed })
+        $dlRate = (1.0 + $qualified.Count) / (2.0 + $group.Count)
         $warmVals = @($group.Group | Where-Object { [double]$_.Warm -gt 0 } | ForEach-Object { [double]$_.Warm })
         $latBonus = if ($warmVals.Count -gt 0) {
             $medWarm = Get-XhttpMedian -Values $warmVals
@@ -226,8 +298,8 @@ function New-XhttpPool {
         }
         else { 1.0 }
         # 少数偶然的快样本不能垄断候选池。按地区命中率增加名额，保留探索权重。
-        $hits = @($group.Group | Where-Object {
-            [int]$_.Rounds -gt 0 -and [int]$_.OK -eq [int]$_.Rounds -and
+        $hits = @($qualified | Where-Object {
+            [int]$_.OK -eq [int]$_.Rounds -and
             [int]$_.Downloads -eq [int]$_.Rounds -and [double]$_.Warm -gt 0 -and
             [double]$_.Warm -lt 200 -and [double]$_.Jitter -le 100
         }).Count

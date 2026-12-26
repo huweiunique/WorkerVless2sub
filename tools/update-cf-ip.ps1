@@ -37,7 +37,7 @@ function Resolve-MaxNodes {
 }
 
 function Wait-CfstPortHeadroom {
-    if ($env:OS -ne 'Windows_NT') { return }
+    if ($env:OS -ne 'Windows_NT') { return [pscustomobject]@{ Degraded = $false } }
 
     try {
         $setting = Get-NetTCPSetting -SettingName Internet -ErrorAction Stop
@@ -47,8 +47,7 @@ function Wait-CfstPortHeadroom {
         $lastPort = $firstPort + $portCount - 1
     }
     catch {
-        Write-Warning "无法读取动态 TCP 端口范围。本轮按 64 并发测速。$($_.Exception.Message)"
-        return
+        return [pscustomobject]@{ Degraded = $true }
     }
 
     $minimumFree = [Math]::Ceiling($portCount / 4)
@@ -60,13 +59,12 @@ function Wait-CfstPortHeadroom {
                 Select-Object -ExpandProperty LocalPort -Unique).Count
         }
         catch {
-            Write-Warning "无法读取动态 TCP 端口占用。本轮按 64 并发测速。$($_.Exception.Message)"
-            return
+            return [pscustomobject]@{ Degraded = $true }
         }
         $free = $portCount - $usedPorts
         if ($free -ge $minimumFree) {
             Write-Host "动态 TCP 端口余量估算: $free / $portCount。"
-            return
+            return [pscustomobject]@{ Degraded = $false }
         }
         if ($check -lt $maxChecks) {
             Write-Warning "动态 TCP 端口余量估算仅 $free / $portCount。等待 15 秒后重查。"
@@ -254,7 +252,7 @@ try {
     $workPrevCsv = Join-Path $workDir "result-prev.csv"
     $prevIpsFile = Join-Path $workDir "prev-ips.txt"
 
-    Write-Host "运行 CloudflareSpeedTest: $CloudflareST"
+    Write-Host "运行 CloudflareSpeedTest"
     Write-Host "节点上限: $maxNodes（BEST_IP_MAX）"
 
     $cfstDir = Split-Path -Parent $CloudflareST
@@ -267,14 +265,22 @@ try {
         )
         Write-Host "测速（$Label）..."
         if ($MeasureOnly) {
-            Wait-CfstPortHeadroom
-            $threads = if ($Census) { "$CensusThreads" } else { '64' }
-            $Arguments += @('-n', $threads)
+            $portStatus = Wait-CfstPortHeadroom
+            $threads = if ($Census) { $CensusThreads } else { 64 }
+            if ($portStatus.Degraded) {
+                $threads = [Math]::Min(64, $threads)
+                Write-Warning "无法读取动态 TCP 端口信息，本轮使用 $threads 并发测速。"
+            }
+            $Arguments += @('-n', "$threads")
+            $discardCfstOutput = [bool]$Census
             $startInfo = New-Object Diagnostics.ProcessStartInfo
             $startInfo.FileName = $CloudflareST
             $startInfo.WorkingDirectory = $cfstDir
-            # 继承输出句柄，避免等待子进程关闭重定向的管道。
             $startInfo.UseShellExecute = $false
+            if ($discardCfstOutput) {
+                $startInfo.RedirectStandardOutput = $true
+                $startInfo.RedirectStandardError = $true
+            }
             if ($PSVersionTable.PSEdition -eq 'Desktop') {
                 # PowerShell 5.1 没有 ArgumentList，按 Windows 命令行规则转义。
                 $startInfo.Arguments = ($Arguments | ForEach-Object {
@@ -292,6 +298,10 @@ try {
             $started = $false
             try {
                 $started = $process.Start()
+                if ($discardCfstOutput) {
+                    $null = $process.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
+                    $null = $process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+                }
                 if (-not $process.WaitForExit($CfstTimeoutSeconds * 1000)) {
                     throw [TimeoutException]::new("CloudflareSpeedTest 测速（$Label）超过 $CfstTimeoutSeconds 秒。")
                 }
@@ -360,7 +370,7 @@ try {
         }
         Invoke-Cfst -Label '地区普查' -Arguments $censusArgs
         if (Test-Path -LiteralPath $workNewCsv) {
-            Import-Csv -LiteralPath $workNewCsv
+            Import-Csv -LiteralPath $workNewCsv -Encoding UTF8
         }
         return
     }

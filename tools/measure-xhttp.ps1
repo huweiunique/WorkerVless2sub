@@ -138,6 +138,9 @@ finally {
 $minPass = [int][math]::Ceiling($Rounds * 2.0 / 3.0)
 $commonPath = Join-Path $PSScriptRoot 'xhttp-common.ps1'
 $curlRawCode = ${function:Invoke-CurlRaw}.ToString()
+$mirrorCounts = @{}
+$statusCounts = @{}
+$hardTimeouts = $windowCuts = $switches = 0
 $p = [Diagnostics.Process]::Start($start)
 try {
     $null = $p.StandardOutput.ReadToEndAsync()
@@ -226,10 +229,15 @@ try {
                     if ($useRange) { $dlArgs += @('-r', "0-$($Bytes - 1)") }
                     $dlArgs += @('-o', 'NUL', '-w', '%{http_code} %{time_starttransfer} %{size_download} %{time_total}', '--url', $dlUrl)
                     $raw = Invoke-CurlRaw -Arguments $dlArgs -HardTimeoutSeconds ($DownloadWindowSeconds + 4)
-                    if ($raw.TimedOut) { break }
+                    $mirrorCounts[$mirrorIdx]++
+                    if ($raw.TimedOut) { $hardTimeouts++; break }
+                    if ($raw.ExitCode -eq 28) { $windowCuts++ }
                     $parsed = Parse-WindowDownloadOutput -Output $raw.Output -ExitCode $raw.ExitCode -TargetBytes $Bytes
+                    $status = if ($parsed.Status -match '^[0-9]{3}$') { $parsed.Status } else { '000' }
+                    $statusCounts[$status]++
                     if ($parsed.Bytes -gt 0) { $row.Payload += $parsed.Bytes }
                     if ($parsed.IsMirrorError -and $validMirrors.Count -gt 1) {
+                        $switches++
                         $mirrorIdx = ($mirrorIdx + 1) % $validMirrors.Count
                         continue
                     }
@@ -250,6 +258,15 @@ finally {
         if (!$p.HasExited) { $p.Kill($true); [void]$p.WaitForExit(3000) }
     }
     finally { $p.Dispose() }
+}
+
+if ($Bytes -gt 0) {
+    $mirrors = @($mirrorCounts.Keys | Sort-Object | ForEach-Object { "#$($_):$($mirrorCounts[$_])" })
+    $statuses = @($statusCounts.Keys | Sort-Object | ForEach-Object { "$($_):$($statusCounts[$_])" })
+    $mirrorText = if ($mirrors.Count) { $mirrors -join ',' } else { '无' }
+    $statusText = if ($statuses.Count) { $statuses -join ',' } else { '无' }
+    Write-Host ("下载 镜像=$mirrorText 状态码=$statusText 硬超时=$hardTimeouts " +
+        "窗口截断(exit 28)=$windowCuts 镜像切换=$switches")
 }
 
 $reportRows = foreach ($row in $rows) {

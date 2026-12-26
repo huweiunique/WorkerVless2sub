@@ -1,6 +1,25 @@
+function Merge-XhttpStabilitySamples {
+    param([object[]]$InitialRows, [object[]]$RunoffRows, [bool]$InitialAnomalous = $false, [bool]$RunoffAnomalous = $false)
+    $covered = @{}
+    foreach ($row in $RunoffRows) {
+        if (!$row -or !$row.IP) { continue }
+        $ip = "$($row.IP)".Trim()
+        if (!$ip) { continue }
+        $covered[$ip] = $true
+        if (!$RunoffAnomalous) { $row }
+    }
+    if (!$InitialAnomalous) {
+        foreach ($row in $InitialRows) {
+            if (!$row -or !$row.IP) { continue }
+            $ip = "$($row.IP)".Trim()
+            if ($ip -and !$covered.ContainsKey($ip)) { $row }
+        }
+    }
+}
+
 # 每次任务每个 IP 只记一次。以 UTC 文件名确定时效，复制目录不会延长样本寿命。
 function Save-XhttpSample {
-    param([string]$Directory, [object[]]$Rows, [datetime]$At, [double]$MinSpeed = 5)
+    param([string]$Directory, [object[]]$Rows, [datetime]$At, [double]$MinSpeed = 5, [double]$MaxWarmLatency = 300)
     $stamp = $At.ToString('yyyyMMddHHmmssfffffff')
     $file = Join-Path $Directory "$stamp.csv"
     $records = foreach ($group in ($Rows | Group-Object IP)) {
@@ -8,12 +27,10 @@ function Save-XhttpSample {
         $warm = 0.0
         foreach ($row in $group.Group) {
             $warm = [math]::Max($warm, [double]$row.Warm)
-            if ([int]$row.OK -ne [int]$row.Rounds -or [double]$row.Warm -le 0 -or
-                [double]$row.Cold -le 0 -or [double]$row.Cold -gt 1500 -or
-                [double]$row.Jitter -gt [math]::Min(350.0, [double]$row.Warm)) { $failed = $true }
-            # 未分到下载名额和轻量任务都没有下载样本，不记为低速。
-            if ([int]$row.Attempts -gt 0 -and ([int]$row.Downloads -lt [math]::Ceiling(2.0 * $row.Rounds / 3) -or
-                [double]$row.Sustained -lt $MinSpeed -or [double]$row.Worst -lt $MinSpeed / 2)) { $failed = $true }
+            if (!(Test-XhttpLatencyQualified -Row $row -MaxWarmLatency $MaxWarmLatency) -or
+                ([int]$row.Attempts -gt 0 -and !(Test-XhttpDownloadQualified -Row $row -MinSpeed $MinSpeed))) {
+                $failed = $true
+            }
         }
         [pscustomobject]@{ IP = $group.Name; Warm = $warm; Failed = [int]$failed }
     }
@@ -27,7 +44,7 @@ function Save-XhttpSample {
 }
 
 function Get-XhttpStability {
-    param([string]$Directory, [double]$MaxWarmLatency)
+    param([string]$Directory)
     $stats = @{}
     if (!$Directory -or !(Test-Path -LiteralPath $Directory -PathType Container)) { return $stats }
     $now = [datetime]::UtcNow
@@ -40,17 +57,19 @@ function Get-XhttpStability {
     foreach ($group in ($samples | Group-Object IP)) {
         $passed = [Collections.Generic.List[double]]::new()
         foreach ($sample in $group.Group) {
-            if ($sample.Failed -eq '0' -and [double]$sample.Warm -gt 0 -and [double]$sample.Warm -le $MaxWarmLatency) {
-                $passed.Add([double]$sample.Warm)
+            $warm = 0.0
+            if ($sample.Failed -eq '0' -and
+                [double]::TryParse($sample.Warm, [Globalization.NumberStyles]::Float, [cultureinfo]::InvariantCulture, [ref]$warm) -and
+                [double]::IsFinite($warm) -and $warm -gt 0) {
+                $passed.Add($warm)
             }
         }
         $missed = $group.Count - $passed.Count
-        # 一次异常抵消 170 至 220 ms 区间的全部速度奖励，重复异常直接淘汰。
         $stats[$group.Name] = [pscustomobject]@{
             PassedRuns = $passed.Count
-            Reject = $missed -ge 2
+            MissedRuns = $missed
             Median = Get-XhttpMedian -Values $passed.ToArray()
-            Penalty = 8 * $missed
+            Penalty = [math]::Min(8, 4 * $missed)
         }
     }
     return $stats

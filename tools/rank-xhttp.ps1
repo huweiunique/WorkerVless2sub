@@ -14,7 +14,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'xhttp-common.ps1')
 
 . "$PSScriptRoot/xhttp-stability.ps1"
-$stability = Get-XhttpStability -Directory $SampleDir -MaxWarmLatency $MaxWarmLatency
+$stability = Get-XhttpStability -Directory $SampleDir
 
 $inv = [Globalization.CultureInfo]::InvariantCulture
 function To-Double($val, [double]$fallback = 0.0) {
@@ -32,51 +32,41 @@ if ($History -and (Test-FreshFile -Path $History -Hours 36)) {
     }
 }
 
-$ranked = foreach ($row in @(Import-Csv -LiteralPath $Report -Encoding UTF8)) {
+$rows = @(Import-Csv -LiteralPath $Report -Encoding UTF8)
+$cut = @{ Connection=0; Warm=0; ColdJitter=0; Downloads=0; Speed=0; Other=0; Penalties=0; Points=0; Subnet=0 }
+$ranked = foreach ($row in $rows) {
     $n = [int](To-Double $row.Rounds 0)
     $ok = [int](To-Double $row.OK 0)
     $ip = "$($row.IP)".Trim()
     $region = if ($row.PSObject.Properties['Region']) { "$($row.Region)".Trim().ToUpperInvariant() } else { '' }
-    if ($n -lt 1 -or $ok -lt [math]::Ceiling(2.0 * $n / 3.0) -or $region -notmatch '^[A-Z]{0,3}$' -or $ip -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { continue }
+    if ($n -lt 1 -or $ok -ne $n) { $cut.Connection++; continue }
+    if ($region -notmatch '^[A-Z]{0,3}$' -or $ip -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { $cut.Other++; continue }
 
-    $lat = To-Double $row.Latency 0
-    $warm = if ($row.PSObject.Properties['Warm']) { To-Double $row.Warm 0 } else { 0 }
-    $cold = if ($row.PSObject.Properties['Cold']) { To-Double $row.Cold 0 } else { 0 }
-    if ($warm -le 0) { $warm = $lat }
-    if ($cold -le 0) { $cold = $lat }
-    if ($warm -le 0 -or ![double]::IsFinite($warm) -or $warm -gt $MaxWarmLatency) { continue }
+    $lat = To-Double $row.Latency
+    $warm = To-Double $row.Warm $lat
+    $cold = To-Double $row.Cold $lat
+    if ($warm -le 0 -or ![double]::IsFinite($warm) -or $warm -gt $MaxWarmLatency) { $cut.Warm++; continue }
 
-    $jitter = To-Double $row.Jitter 0
-    if ($cold -gt 1500 -or $jitter -gt [math]::Min(350.0, $warm) -or $ok -ne $n) { continue }
+    $jitter = To-Double $row.Jitter
+    if (![double]::IsFinite($cold) -or $cold -le 0 -or $cold -gt 1500 -or
+        ![double]::IsFinite($jitter) -or $jitter -gt [math]::Min(350.0, $warm)) { $cut.ColdJitter++; continue }
     $prior = if ($past.ContainsKey($ip)) { $past[$ip] } else { $null }
     $downloads = [int](To-Double $row.Downloads 0)
-    $sustained = 0.0
-    $worst = 0.0
-    $success = 0.0
-
     if ($Light) {
-        if (!$prior) { continue }
-        $sustained = if ($prior.PSObject.Properties['Sustained']) { To-Double $prior.Sustained 0 } else { To-Double $prior.Speed 0 }
-        $worst = if ($prior.PSObject.Properties['Worst']) { To-Double $prior.Worst $sustained } else { $sustained }
+        if (!$prior) { $cut.Other++; continue }
         $priorSucc = To-Double $prior.Success 0.5
-        $success = ([math]::Min(1.0, $ok / [double]$n) + $priorSucc) / 2.0
+        $success = (1.0 + $priorSucc) / 2.0
+        $source = $prior
     }
     else {
-        if ($downloads -lt [math]::Ceiling(2.0 * $n / 3.0)) { continue }
-        $sustained = if ($row.PSObject.Properties['Sustained'] -and (To-Double $row.Sustained 0) -gt 0) {
-            To-Double $row.Sustained 0
-        }
-        else {
-            To-Double $row.Speed 0
-        }
-        $worst = if ($row.PSObject.Properties['Worst'] -and (To-Double $row.Worst 0) -gt 0) {
-            To-Double $row.Worst 0
-        }
-        else { $sustained }
-        $success = ([math]::Min($n, $ok) + [math]::Min($n, $downloads)) / (2.0 * $n)
+        if ($downloads -lt [math]::Ceiling(2.0 * $n / 3.0)) { $cut.Downloads++; continue }
+        $success = ($n + [math]::Min($n, $downloads)) / (2.0 * $n)
+        $source = $row
     }
-
-    if (![double]::IsFinite($sustained) -or $sustained -lt $MinSpeed -or $worst -lt ($MinSpeed * 0.5)) { continue }
+    $sustained = To-Double $source.Sustained (To-Double $source.Speed)
+    $worst = To-Double $source.Worst $sustained
+    if (![double]::IsFinite($sustained) -or $sustained -lt $MinSpeed -or
+        ![double]::IsFinite($worst) -or $worst -lt ($MinSpeed * 0.5)) { $cut.Speed++; continue }
 
     $priorStab = if ($prior) {
         if ($prior.PSObject.Properties['HistorySuccess']) { To-Double $prior.HistorySuccess 0.5 } else { To-Double $prior.Success 0.5 }
@@ -85,19 +75,21 @@ $ranked = foreach ($row in @(Import-Csv -LiteralPath $Report -Encoding UTF8)) {
     $nextHist = if ($prior) { 0.6 * $success + 0.4 * $priorStab } else { $success }
 
     # 计入请求等待时间，旧版报告缺少全程速度时沿用持续速度。
-    $source = if ($Light) { $prior } else { $row }
     $totalSpeed = To-Double $source.TotalSpeed $sustained
-    if (![double]::IsFinite($totalSpeed) -or $totalSpeed -le 0) { continue }
+    if (![double]::IsFinite($totalSpeed) -or $totalSpeed -le 0) { $cut.Other++; continue }
     $track = $stability[$ip]
-    if ($track -and $track.Reject) { continue }
     # 历史只用于降权，不能把本轮慢节点抬高，也不修改对外展示的实测延迟。
     $ratedWarm = if ($track) { [math]::Max($warm, $track.Median) } else { $warm }
     # 历史项按独立达标时段逐步给分，不额外增加总分或改变入选比例。
     if ($track) { $priorStab = [math]::Min($nextHist, 0.25 * (1 + $track.PassedRuns)) }
     $score = Get-XhttpScore -WarmLatency $ratedWarm -ColdLatency $cold -Jitter $jitter `
         -SuccessRate $success -HistoryStability $priorStab -SustainedSpeed ([math]::Min($sustained, $totalSpeed)) -WorstSpeed $worst
-    if ($track) { $score = [math]::Round($score - $track.Penalty, 3) }
-    if ($score -le 0) { continue }
+    if ($track.Penalty -gt 0) {
+        $cut.Penalties++
+        $cut.Points += $track.Penalty
+        $score = [math]::Round($score - $track.Penalty, 3)
+    }
+    if ($score -le 0) { $cut.Other++; continue }
 
     [pscustomobject]@{
         IP             = $ip
@@ -119,11 +111,8 @@ $ranked = foreach ($row in @(Import-Csv -LiteralPath $Report -Encoding UTF8)) {
 }
 
 $sorted = @($ranked | Sort-Object @{ Expression = 'Score'; Descending = $true }, Latency, IP)
-if ($sorted.Count -lt $MinCount) {
-    throw '通过真实链路复测的节点不足，保留旧结果'
-}
-
-$bestScore = [double]$sorted[0].Score
+$bestScore = if ($sorted.Count) { [double]$sorted[0].Score } else { 0 }
+$eligible = @($sorted | Where-Object { $_.Score -ge 0.72 * $bestScore })
 $regionCap = [int][math]::Ceiling($Top / 2.0)
 $chosen = [Collections.Generic.List[object]]::new()
 $chosenIps = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -131,16 +120,26 @@ $chosenIps = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordina
 # 两轮使用相同分数线。先分散地区和网段，再按原分数线放宽到同段 4 个。
 foreach ($preferDiversity in $true, $false) {
     $subnetCap = if ($preferDiversity) { 2 } else { 4 }
-    foreach ($item in $sorted) {
-        if ($chosen.Count -ge $Top -or $item.Score -lt 0.72 * $bestScore) { break }
+    foreach ($item in $eligible) {
+        if ($chosen.Count -ge $Top) { break }
         if ($chosenIps.Contains($item.IP)) { continue }
-        if (@($chosen | Where-Object { $_.Subnet -eq $item.Subnet }).Count -ge $subnetCap) { continue }
+        if (@($chosen | Where-Object { $_.Subnet -eq $item.Subnet }).Count -ge $subnetCap) {
+            if (!$preferDiversity) { $cut.Subnet++ }
+            continue
+        }
         if ($preferDiversity -and @($chosen | Where-Object { $_.Region -eq $item.Region }).Count -ge $regionCap) { continue }
         $chosen.Add($item)
         [void]$chosenIps.Add($item.IP)
     }
 }
 
+Write-Host ("排名 输入=$($rows.Count) 合格=$($sorted.Count) 淘汰 连通=$($cut.Connection) 热延迟=$($cut.Warm) " +
+    "冷延迟/抖动=$($cut.ColdJitter) 下载次数=$($cut.Downloads) 速度=$($cut.Speed) 其他=$($cut.Other) " +
+    "历史扣分=$($cut.Penalties)个/$($cut.Points)分 72%截断=$($sorted.Count - $eligible.Count) 网段截断=$($cut.Subnet) 入选=$($chosen.Count)")
+if (!$sorted.Count -and $MinCount -eq 0) {
+    Save-XhttpFile -Path $OutputPath -Lines @()
+    return
+}
 if ($chosen.Count -lt $MinCount) {
     throw '通过真实链路复测的节点不足，保留旧结果'
 }
