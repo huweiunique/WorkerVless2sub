@@ -131,6 +131,31 @@ function Test-XhttpDownloadQualified {
         [double]::IsFinite($worst) -and $worst -ge $MinSpeed / 2.0
 }
 
+function Get-XhttpPeakPenalizedRegions {
+    param([object[]]$Rows, [double]$MinSpeed = 5, [double]$MaxWarmLatency = 350, [int]$MinRegionSamples = 3)
+    $regions = @{}
+    $anyQualified = $false
+    foreach ($row in $Rows) {
+        $region = if ($row -and $row.PSObject.Properties['Region']) { "$($row.Region)".Trim().ToUpperInvariant() } else { '' }
+        if ($region -cnotmatch '^[A-Z]{3}$') { continue }
+        if (!$regions.ContainsKey($region)) { $regions[$region] = @{ Total = 0; Qualified = 0 } }
+        $regions[$region].Total++
+        if ((Test-XhttpLatencyQualified -Row $row -MaxWarmLatency $MaxWarmLatency) -and
+            (Test-XhttpDownloadQualified -Row $row -MinSpeed $MinSpeed)) {
+            $regions[$region].Qualified++
+            $anyQualified = $true
+        }
+    }
+    $penalized = @{}
+    if (!$anyQualified) { return $penalized }
+    foreach ($region in $regions.Keys) {
+        if ($regions[$region].Total -ge $MinRegionSamples -and $regions[$region].Qualified -eq 0) {
+            $penalized[$region] = $true
+        }
+    }
+    return $penalized
+}
+
 function Test-ColoMapFresh {
     param([object[]]$Rows, [double]$TtlHours = 47, [DateTime]$NowUtc = [DateTime]::UtcNow)
     if (!$Rows -or $Rows.Count -eq 0) { return $false }

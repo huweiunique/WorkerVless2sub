@@ -44,7 +44,7 @@ function Save-XhttpSample {
 }
 
 function Get-XhttpStability {
-    param([string]$Directory)
+    param([string]$Directory, [int]$MinCongestionSamples = 10, [double]$MinPassRate = 0.05)
     $stats = @{}
     if (!$Directory -or !(Test-Path -LiteralPath $Directory -PathType Container)) { return $stats }
     $now = [datetime]::UtcNow
@@ -53,19 +53,33 @@ function Get-XhttpStability {
     $files = Get-ChildItem -LiteralPath $Directory -File -Filter '*.csv' |
         Where-Object { $_.BaseName -match '^\d{21}$' -and $_.BaseName -ge $start -and $_.BaseName -le $end } |
         Sort-Object Name
-    $samples = foreach ($file in $files) { Import-Csv -LiteralPath $file.FullName -Encoding UTF8 }
-    foreach ($group in ($samples | Group-Object IP)) {
-        $passed = [Collections.Generic.List[double]]::new()
-        foreach ($sample in $group.Group) {
+    $byIp = @{}
+    foreach ($file in $files) {
+        $passedCount = 0
+        $valid = @(foreach ($sample in (Import-Csv -LiteralPath $file.FullName -Encoding UTF8)) {
+            if (!$sample -or [string]::IsNullOrWhiteSpace("$($sample.IP)")) { continue }
             $warm = 0.0
-            if ($sample.Failed -eq '0' -and
+            $passed = $sample.Failed -eq '0' -and
                 [double]::TryParse($sample.Warm, [Globalization.NumberStyles]::Float, [cultureinfo]::InvariantCulture, [ref]$warm) -and
-                [double]::IsFinite($warm) -and $warm -gt 0) {
-                $passed.Add($warm)
+                [double]::IsFinite($warm) -and $warm -gt 0
+            if ($passed) { $passedCount++ }
+            @{ IP = "$($sample.IP)".Trim(); Passed = $passed; Warm = $warm }
+        })
+        $congested = $valid.Count -ge $MinCongestionSamples -and ($passedCount / $valid.Count) -lt $MinPassRate
+        foreach ($row in $valid) {
+            if ($congested -and !$row.Passed) { continue }
+            $ip = $row.IP
+            if (!$byIp.ContainsKey($ip)) {
+                $byIp[$ip] = @{ Passed = [Collections.Generic.List[double]]::new(); Missed = 0 }
             }
+            if ($row.Passed) { $byIp[$ip].Passed.Add($row.Warm) }
+            else { $byIp[$ip].Missed++ }
         }
-        $missed = $group.Count - $passed.Count
-        $stats[$group.Name] = [pscustomobject]@{
+    }
+    foreach ($ip in $byIp.Keys) {
+        $passed = $byIp[$ip].Passed
+        $missed = $byIp[$ip].Missed
+        $stats[$ip] = [pscustomobject]@{
             PassedRuns = $passed.Count
             MissedRuns = $missed
             Median = Get-XhttpMedian -Values $passed.ToArray()

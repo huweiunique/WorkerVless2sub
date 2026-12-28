@@ -74,6 +74,10 @@ try {
     $history = Join-Path $StateDir 'history.csv'
     $mapPath = Join-Path $StateDir 'colo-map.csv'
     $recent = Join-Path $StateDir "last-download-$Mode.csv"
+    $refreshRecent = Join-Path $StateDir 'last-download-Refresh.csv'
+    if ($Mode -eq 'Full' -and (Test-FreshFile -Path $refreshRecent -Hours 36)) {
+        $ranking.PeakReport = $refreshRecent
+    }
     $report = Join-Path $StateDir ('probe-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fffffff') + '.csv')
     $stale = Join-Path $StateDir 'stale'
     [IO.File]::WriteAllText($stale, (Get-Date).ToString('o'))

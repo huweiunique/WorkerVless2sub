@@ -355,6 +355,37 @@ IP,Region,Order,Rounds,OK,Downloads,Attempts,Latency,Cold,Warm,Jitter,Speed,Tota
     foreach ($hour in 1,2) { Save-XhttpSample -Directory $dualDir -Rows $dual -At $now.AddHours(-$hour) }
     if ((Get-XhttpStability -Directory $dualDir)[$dual[0].IP].Penalty -ne 8) { throw '重复异常未封顶' }
 
+    $congestionDir = Join-Path $dir 'congestion'
+    [void][IO.Directory]::CreateDirectory($congestionDir)
+    $snapshot = @(1..21 | ForEach-Object {
+        [pscustomobject]@{ IP="192.0.2.$_"; Warm=150; Failed=[int]($_ -ne 1) }
+    })
+    $snapshot[20].Failed = 0
+    $snapshot[20].Warm = 'NaN'
+    $stamps = @(0..2 | ForEach-Object { $now.AddHours(-$_).ToString('yyyyMMddHHmmssfffffff') })
+    $snapshot | Export-Csv "$congestionDir/$($stamps[0]).csv" -NoTypeInformation
+    $snapshot[1..10] | Export-Csv "$congestionDir/$($stamps[1]).csv" -NoTypeInformation
+    [pscustomobject]@{ IP=" $($snapshot[1].IP) "; Warm=145; Failed=0 } |
+        Export-Csv "$congestionDir/$($stamps[2]).csv" -NoTypeInformation
+    $stats = Get-XhttpStability -Directory $congestionDir
+    $kept = $stats[$snapshot[0].IP]
+    $prior = $stats[$snapshot[1].IP]
+    if ($stats.Count -ne 2 -or $kept.PassedRuns -ne 1 -or $kept.Median -ne 150 -or
+        $prior.PassedRuns -ne 1 -or $prior.MissedRuns -ne 0 -or $prior.Penalty -ne 0 -or $prior.Median -ne 145) {
+        throw '极端拥堵快照未保留通过记录，或为失败节点记入了历史'
+    }
+
+    $normalDir = Join-Path $dir 'normal'
+    [void][IO.Directory]::CreateDirectory($normalDir)
+    $blank = [pscustomobject]@{ IP=' '; Warm=0; Failed=1 }
+    ($snapshot[0..19] + $blank) | Export-Csv "$normalDir/$($stamps[0]).csv" -NoTypeInformation
+    foreach ($hour in 1,2) {
+        $snapshot[1..9] | Export-Csv "$normalDir/$($stamps[$hour]).csv" -NoTypeInformation
+    }
+    $stats = Get-XhttpStability -Directory $normalDir
+    if ($stats[$snapshot[10].IP].Penalty -ne 4 -or $stats[$snapshot[1].IP].MissedRuns -ne 3 -or
+        $stats[$snapshot[1].IP].Penalty -ne 8) { throw '通过率恰好 5% 或不足 10 个样本时未正常计罚' }
+
     $mixedDir = Join-Path $dir 'mixed'
     $mixed = $dual[3].PSObject.Copy()
     $mixed.Warm = 350
@@ -435,6 +466,58 @@ IP,Region,Order,Rounds,OK,Downloads,Attempts,Latency,Cold,Warm,Jitter,Speed,Tota
     if ((Get-FileHash $record).Hash -ne $recordHash) { throw '轻量刷新重置了历史有效期' }
     $pool = @(New-XhttpPool -Map $many -HistoryRows $saved -Count 120 -ArchiveRows $saved)
     if (@($pool | Where-Object { $_.'IP 地址' -in $saved.IP }).Count -ne 0) { throw '历史回选挤占已复测节点名额' }
+
+    $peakFile = Join-Path $dir 'peak.csv'
+    $peakRows = @'
+Region,Rounds,OK,Warm,Cold,Jitter,Downloads,Sustained,Worst
+ aaa ,3,3,350,600,10,3,4,3
+AAA,3,3,351,600,10,3,6,4
+AAA,3,3,250,600,10,1,6,4
+BBB,3,3,350,600,10,2,5,2.5
+BBB,3,3,351,600,10,3,6,4
+BBB,3,3,351,600,10,3,6,4
+CCC,3,3,351,600,10,3,6,4
+CCC,3,3,351,600,10,3,6,4
+'@ | ConvertFrom-Csv
+    $penalized = Get-XhttpPeakPenalizedRegions -Rows $peakRows
+    if ($penalized.Count -ne 1 -or !$penalized['AAA']) { throw '高峰地区样本数或延迟、下载达标判定错误' }
+    $peakRows | Export-Csv $peakFile -NoTypeInformation
+    $regions = 'AAA','BBB','CCC'
+    $candidates = @(for ($i = 0; $i -lt $regions.Count; $i++) {
+        $node = $quality[0].PSObject.Copy()
+        $node.Region = $regions[$i]
+        $node.IP = $snapshot[$i + 2].IP
+        $node
+    })
+    $candidates | Export-Csv $inputFile -NoTypeInformation
+    $rankArgs = @{ Report=$inputFile; OutputPath=$outputFile; MinSpeed=5; MaxWarmLatency=300 }
+    & $rank @rankArgs
+    $baseScore = [decimal](Import-Csv $outputFile)[0].'综合评分'
+    & $rank @rankArgs -SampleDir $congestionDir
+    if (@(Import-Csv $outputFile | Where-Object { [decimal]$_.'综合评分' -ne $baseScore }).Count) {
+        throw '仅在极端拥堵时失败的节点被限制历史稳定分'
+    }
+    $summary = & $rank @rankArgs -PeakReport $peakFile 6>&1
+    $scored = @(Import-Csv $outputFile)
+    if (($summary -join ' ') -notmatch '高峰扣分=1个/15分' -or $scored.Count -ne 3 -or
+        $scored[-1].'地区码' -ne 'AAA' -or $baseScore - [decimal]$scored[-1].'综合评分' -ne 15 -or
+        [decimal]$scored[0].'综合评分' -ne $baseScore -or [decimal]$scored[1].'综合评分' -ne $baseScore) {
+        throw '高峰扣分未仅对样本充足且无合格节点的地区扣 15 分，或汇总错误'
+    }
+    $peakHistory = Join-Path $dir 'peak-history.csv'
+    & $rank @rankArgs -History $peakHistory
+    & $rank @rankArgs -Light -History $peakHistory
+    $lightHash = (Get-FileHash $outputFile).Hash
+    & $rank @rankArgs -Light -History $peakHistory -PeakReport $peakFile
+    if ((Get-FileHash $outputFile).Hash -ne $lightHash) { throw 'Light 错误应用高峰扣分' }
+    $noneQualified = @($peakRows | Where-Object Region -ne 'BBB')
+    $noneQualified | Export-Csv $peakFile -NoTypeInformation
+    & $rank @rankArgs -PeakReport $peakFile
+    if ((Get-XhttpPeakPenalizedRegions -Rows $noneQualified).Count -or
+        @(Import-Csv $outputFile | Where-Object { [decimal]$_.'综合评分' -ne $baseScore }).Count) {
+        throw '所有地区均无合格节点时仍然扣分'
+    }
+
     $sandbox = Join-Path $dir 'pipeline'
     [void][IO.Directory]::CreateDirectory($sandbox)
     foreach ($scriptName in 'run-xhttp','rank-xhttp','xhttp-common','xhttp-stability') {
@@ -541,6 +624,44 @@ Import-Csv $Pool | ForEach-Object {
     $fixture.Cleanup = $true
     try { & $run @argsRun -Mode Refresh -ForceCensus; throw '扩展进程清理失败未退出' }
     catch { if (!$_.Exception.Data['CfstCleanupFailed']) { throw } }
+
+    $peakMap = @(foreach ($node in $quality[0..5]) {
+        [pscustomobject]@{
+            IP=$node.IP; Subnet=($node.IP -replace '\.\d+$',''); Latency=100
+            Region=if ($node.Region -eq $quality[0].Region) { 'AAA' } else { 'BBB' }
+            Source='census'; UpdatedUtc=$now.ToString('o')
+        }
+    })
+    foreach ($case in @(
+        @{ Mode='Full'; Hours=35; Penalty=15; KeepRefreshReport=$false }
+        @{ Mode='Full'; Hours=37; Penalty=0; KeepRefreshReport=$false }
+        @{ Mode='Refresh'; Hours=1; Penalty=0; KeepRefreshReport=$true }
+    )) {
+        $state = Join-Path $sandbox "$($case.Mode)-$($case.Hours)"
+        [void][IO.Directory]::CreateDirectory($state)
+        $board = "$state/board.csv"
+        $refreshFile = "$state/last-download-Refresh.csv"
+        $peakMap | Export-Csv "$state/colo-map.csv" -NoTypeInformation
+        $peakRows | Export-Csv $refreshFile -NoTypeInformation
+        (Get-Item $refreshFile).LastWriteTimeUtc = $now.AddHours(-$case.Hours)
+        $fixture = @{ Limit=if ($case.Mode -eq 'Refresh') { 350 } else { 300 }; NoDownloads=$case.KeepRefreshReport }
+        $boards = @("$state/shortlist.csv", $board)
+        if ($case.KeepRefreshReport) {
+            $peakMap | Select-Object @{n='IP 地址';e={$_.IP}}, @{n='地区码';e={$_.Region}} |
+                Export-Csv $board -NoTypeInformation
+            $boards = @($board)
+        }
+        & $run -Mode $case.Mode -StateDir $state -CsvPath $board -MaxNodes 6 -DailyBytes 0
+        foreach ($path in $boards) {
+            $scored = @(Import-Csv $path)
+            $sameMetricsBaseline = [decimal]($scored | Where-Object 地区码 -eq 'BBB' | Select-Object -First 1).'综合评分'
+            $affected = @($scored | Where-Object 地区码 -eq 'AAA')
+            if ($scored.Count -ne 6 -or $affected.Count -ne 3 -or
+                @($affected | Where-Object { $sameMetricsBaseline - [decimal]$_.'综合评分' -ne $case.Penalty }).Count) {
+                throw "$($case.Mode) 使用 $($case.Hours) 小时前的刷新报告时，$(Split-Path -Leaf $path) 高峰扣分错误"
+            }
+        }
+    }
     'PASS'
 }
 finally {

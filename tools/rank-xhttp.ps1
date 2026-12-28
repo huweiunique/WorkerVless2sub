@@ -8,13 +8,20 @@
     [switch]$Light,
     [double]$MinSpeed = 0.4,
     [double]$MaxWarmLatency = 450,
-    [string]$ArchivePath
+    [string]$ArchivePath,
+    [string]$PeakReport,
+    [double]$PeakMaxWarmLatency = 350
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'xhttp-common.ps1')
 
 . "$PSScriptRoot/xhttp-stability.ps1"
 $stability = Get-XhttpStability -Directory $SampleDir
+$peakPenalized = @{}
+if (!$Light -and $PeakReport -and (Test-Path -LiteralPath $PeakReport -PathType Leaf)) {
+    $peakRows = @(Import-Csv -LiteralPath $PeakReport -Encoding UTF8)
+    $peakPenalized = Get-XhttpPeakPenalizedRegions -Rows $peakRows -MinSpeed $MinSpeed -MaxWarmLatency $PeakMaxWarmLatency
+}
 
 $inv = [Globalization.CultureInfo]::InvariantCulture
 function To-Double($val, [double]$fallback = 0.0) {
@@ -33,7 +40,7 @@ if ($History -and (Test-FreshFile -Path $History -Hours 36)) {
 }
 
 $rows = @(Import-Csv -LiteralPath $Report -Encoding UTF8)
-$cut = @{ Connection=0; Warm=0; ColdJitter=0; Downloads=0; Speed=0; Other=0; Penalties=0; Points=0; Subnet=0 }
+$cut = @{ Connection=0; Warm=0; ColdJitter=0; Downloads=0; Speed=0; Other=0; Penalties=0; Points=0; PeakPenalties=0; PeakPoints=0; Subnet=0 }
 $ranked = foreach ($row in $rows) {
     $n = [int](To-Double $row.Rounds 0)
     $ok = [int](To-Double $row.OK 0)
@@ -84,10 +91,15 @@ $ranked = foreach ($row in $rows) {
     if ($track) { $priorStab = [math]::Min($nextHist, 0.25 * (1 + $track.PassedRuns)) }
     $score = Get-XhttpScore -WarmLatency $ratedWarm -ColdLatency $cold -Jitter $jitter `
         -SuccessRate $success -HistoryStability $priorStab -SustainedSpeed ([math]::Min($sustained, $totalSpeed)) -WorstSpeed $worst
-    if ($track.Penalty -gt 0) {
+    if ($track -and $track.Penalty -gt 0) {
         $cut.Penalties++
         $cut.Points += $track.Penalty
         $score = [math]::Round($score - $track.Penalty, 3)
+    }
+    if ($region -and $peakPenalized.ContainsKey($region)) {
+        $score = [math]::Round($score - 15, 3)
+        $cut.PeakPenalties++
+        $cut.PeakPoints += 15
     }
     if ($score -le 0) { $cut.Other++; continue }
 
@@ -135,7 +147,8 @@ foreach ($preferDiversity in $true, $false) {
 
 Write-Host ("排名 输入=$($rows.Count) 合格=$($sorted.Count) 淘汰 连通=$($cut.Connection) 热延迟=$($cut.Warm) " +
     "冷延迟/抖动=$($cut.ColdJitter) 下载次数=$($cut.Downloads) 速度=$($cut.Speed) 其他=$($cut.Other) " +
-    "历史扣分=$($cut.Penalties)个/$($cut.Points)分 72%截断=$($sorted.Count - $eligible.Count) 网段截断=$($cut.Subnet) 入选=$($chosen.Count)")
+    "历史扣分=$($cut.Penalties)个/$($cut.Points)分 高峰扣分=$($cut.PeakPenalties)个/$($cut.PeakPoints)分 " +
+    "72%截断=$($sorted.Count - $eligible.Count) 网段截断=$($cut.Subnet) 入选=$($chosen.Count)")
 if (!$sorted.Count -and $MinCount -eq 0) {
     Save-XhttpFile -Path $OutputPath -Lines @()
     return
