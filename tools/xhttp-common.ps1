@@ -122,22 +122,32 @@ function Test-XhttpLatencyQualified {
         [double]::IsFinite($jitter) -and $jitter -le [math]::Min(350.0, $warm)
 }
 
+function Get-XhttpDownloadRounds {
+    param($Row)
+    if ($Row.PSObject.Properties['DownloadRounds'] -and [int]$Row.DownloadRounds -gt 0) {
+        return [int]$Row.DownloadRounds
+    }
+    return [int]$Row.Rounds
+}
+
 function Test-XhttpDownloadQualified {
     param($Row, [double]$MinSpeed)
+    $dlRounds = Get-XhttpDownloadRounds -Row $Row
     $sustained = if ("$($Row.Sustained)" -ne '') { [double]$Row.Sustained } else { [double]$Row.Speed }
     $worst = if ("$($Row.Worst)" -ne '') { [double]$Row.Worst } else { $sustained }
-    return [int]$Row.Rounds -gt 0 -and [int]$Row.Downloads -ge [math]::Ceiling(2.0 * $Row.Rounds / 3.0) -and
+    return $dlRounds -gt 0 -and [int]$Row.Downloads -ge [math]::Ceiling(2.0 * $dlRounds / 3.0) -and
         [double]::IsFinite($sustained) -and $sustained -ge $MinSpeed -and
         [double]::IsFinite($worst) -and $worst -ge $MinSpeed / 2.0
 }
 
 function Get-XhttpPeakPenalizedRegions {
-    param([object[]]$Rows, [double]$MinSpeed = 5, [double]$MaxWarmLatency = 350, [int]$MinRegionSamples = 3)
+    param([object[]]$Rows, [double]$MinSpeed = 5, [double]$MaxWarmLatency = 300, [int]$MinRegionSamples = 3)
     $regions = @{}
     $anyQualified = $false
     foreach ($row in $Rows) {
         $region = if ($row -and $row.PSObject.Properties['Region']) { "$($row.Region)".Trim().ToUpperInvariant() } else { '' }
         if ($region -cnotmatch '^[A-Z]{3}$') { continue }
+        if ($row.PSObject.Properties['Attempts'] -and "$($row.Attempts)" -ne '' -and [int]$row.Attempts -le 0) { continue }
         if (!$regions.ContainsKey($region)) { $regions[$region] = @{ Total = 0; Qualified = 0 } }
         $regions[$region].Total++
         if ((Test-XhttpLatencyQualified -Row $row -MaxWarmLatency $MaxWarmLatency) -and
@@ -175,7 +185,8 @@ function Test-ColoMapFresh {
 }
 
 function Merge-ColoMapRows {
-    param([object[]]$ExistingRows, [object[]]$FreshCensusRows, [object[]]$ProbeReportRows, [DateTime]$NowUtc = [DateTime]::UtcNow)
+    param([object[]]$ExistingRows, [object[]]$FreshCensusRows, [object[]]$ProbeReportRows,
+        [DateTime]$NowUtc = [DateTime]::UtcNow, [double]$MaxProbeLatency = 400)
     $byIp = [ordered]@{}
     $stamp = $NowUtc.ToString('o')
     $probeCutoff = $NowUtc.AddHours(-168)
@@ -192,7 +203,7 @@ function Merge-ColoMapRows {
         $dt = [DateTime]::MinValue
         $lat = 0.0
         if ([double]::TryParse($old.Latency, [Globalization.NumberStyles]::Float, [cultureinfo]::InvariantCulture, [ref]$lat) -and
-            [double]::IsFinite($lat) -and $lat -gt 0 -and
+            [double]::IsFinite($lat) -and $lat -gt 0 -and $lat -le $MaxProbeLatency -and
             [DateTime]::TryParse("$($old.UpdatedUtc)", [cultureinfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$dt) -and
             $dt.ToUniversalTime() -ge $probeCutoff) {
             $byIp[$old.IP] = $old
@@ -208,7 +219,7 @@ function Merge-ColoMapRows {
         $value = if ("$($r.Warm)" -ne '') { $r.Warm } else { $r.Latency }
         $lat = 0.0
         if (![double]::TryParse($value, [Globalization.NumberStyles]::Float, [cultureinfo]::InvariantCulture, [ref]$lat) -or
-            ![double]::IsFinite($lat) -or $lat -le 0) { continue }
+            ![double]::IsFinite($lat) -or $lat -le 0 -or $lat -gt $MaxProbeLatency) { continue }
         $byIp[$ip] = [pscustomobject]@{
             IP         = $ip
             Subnet     = ($ip -replace '\.\d+$', '')
@@ -325,7 +336,7 @@ function New-XhttpPool {
         # 少数偶然的快样本不能垄断候选池。按地区命中率增加名额，保留探索权重。
         $hits = @($qualified | Where-Object {
             [int]$_.OK -eq [int]$_.Rounds -and
-            [int]$_.Downloads -eq [int]$_.Rounds -and [double]$_.Warm -gt 0 -and
+            [int]$_.Downloads -eq (Get-XhttpDownloadRounds -Row $_) -and [double]$_.Warm -gt 0 -and
             [double]$_.Warm -lt 200 -and [double]$_.Jitter -le 100
         }).Count
         $focus = 1.0 + 3.0 * $hits / ($group.Count + 2.0)
@@ -364,7 +375,7 @@ function New-XhttpPool {
     }
 
     $seen16 = @{}
-    $sample = foreach ($entry in @($Map | Sort-Object { [double]$_.Latency })) {
+    $sample = foreach ($entry in @($Map | Sort-Object { [int]($_.Source -eq 'probe') }, { [double]$_.Latency })) {
         $key = "$($entry.Region)|$($entry.Subnet -replace '\.\d+$','')"
         $index = if ($seen16.ContainsKey($key)) { [int]$seen16[$key] } else { 0 }
         $seen16[$key] = $index + 1

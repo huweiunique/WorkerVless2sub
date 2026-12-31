@@ -13,9 +13,13 @@ param(
     [ValidateRange(0, 100000000000)][long]$DailyBytes = 0
 )
 $ErrorActionPreference = 'Stop'
+$hour = (Get-Date).Hour
 if (!$Mode) {
-    $hour = (Get-Date).Hour
     $Mode = if ($hour -eq 8) { 'Full' } elseif ($hour -eq 23) { 'Light' } else { 'Refresh' }
+}
+$effectiveMinSpeed = $MinSpeed
+if (-not $PSBoundParameters.ContainsKey('MinSpeed') -and $Mode -eq 'Refresh' -and $hour -ge 19 -and $hour -lt 23) {
+    $effectiveMinSpeed = 3.0
 }
 if (-not $PSBoundParameters.ContainsKey('DailyBytes') -and $env:XHTTP_DAILY_BUDGET_BYTES -match '^\d+$') {
     $DailyBytes = [long]$env:XHTTP_DAILY_BUDGET_BYTES
@@ -57,17 +61,33 @@ function Write-XhttpStageSummary {
 
 $lock = [IO.File]::Open((Join-Path $StateDir 'xhttp.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
 try {
-    $maxWarmLatency = if ($Mode -eq 'Refresh') { 350 } else { 300 }
+    $profile = @{
+        Full = @{
+            MaxWarmLatency = 300; InitialFinalists = 24
+            InitialBytes = 4000000L; InitialWindowSec = 5; InitialDownloadRounds = 1
+            RunoffBytes = 5000000L; RunoffWindowSec = 5; RunoffDownloadRounds = 2
+        }
+        Refresh = @{
+            MaxWarmLatency = 300; InitialFinalists = 20
+            InitialBytes = 4000000L; InitialWindowSec = 5; InitialDownloadRounds = 1
+            RunoffBytes = 5000000L; RunoffWindowSec = 5; RunoffDownloadRounds = 2
+        }
+        Light = @{
+            MaxWarmLatency = 300; InitialFinalists = 0
+            InitialBytes = 0L; InitialWindowSec = 5; InitialDownloadRounds = 0
+            RunoffBytes = 0L; RunoffWindowSec = 5; RunoffDownloadRounds = 0
+        }
+    }[$Mode]
     $sample = @{
         Directory = Join-Path $StateDir 'stability'
         At = [datetime]::UtcNow
-        MaxWarmLatency = $maxWarmLatency
-        MinSpeed = $MinSpeed
+        MaxWarmLatency = $profile.MaxWarmLatency
+        MinSpeed = $effectiveMinSpeed
     }
     $ranking = @{
         SampleDir = $sample.Directory
-        MinSpeed = $MinSpeed
-        MaxWarmLatency = $maxWarmLatency
+        MinSpeed = $effectiveMinSpeed
+        MaxWarmLatency = $profile.MaxWarmLatency
     }
     $pool = Join-Path $StateDir 'pool.csv'
     $archive = Join-Path $StateDir 'weekly.csv'
@@ -83,8 +103,6 @@ try {
     [IO.File]::WriteAllText($stale, (Get-Date).ToString('o'))
 
     $light = $Mode -eq 'Light'
-    $size = if ($light) { 0L } elseif ($Mode -eq 'Full') { 15000000L } else { 10000000L }
-    $windowSec = if ($Mode -eq 'Full') { 8 } else { 7 }
     $budgetFile = Join-Path $StateDir ('daily-bytes-' + (Get-Date -Format 'yyyyMMdd') + '.txt')
     $used = 0L
     if (!$light -and (Test-Path -LiteralPath $budgetFile)) {
@@ -93,7 +111,9 @@ try {
         elseif ($record) { throw '预算记录无效' }
     }
 
-    $slots = Get-DownloadPlan -Budget $DailyBytes -Used $used -Size (2 * $size) -Finalists 40 -Rounds 3
+    $initialCost = $profile.InitialBytes * $profile.InitialDownloadRounds
+    $slotCost = $initialCost + $profile.RunoffBytes * $profile.RunoffDownloadRounds
+    $slots = Get-DownloadPlan -Budget $DailyBytes -Used $used -Size $slotCost -Finalists $profile.InitialFinalists -Rounds 1
     $inputFile = $CsvPath
     $mapRows = @()
     $censusReason = 'Light 跳过'
@@ -173,28 +193,30 @@ try {
     if (!$light) {
         $past = if (Test-FreshFile -Path $history -Hours 36) { @(Import-Csv -LiteralPath $history -Encoding UTF8) } else { @() }
         $last = if (Test-FreshFile -Path $recent -Hours 36) { @(Import-Csv -LiteralPath $recent -Encoding UTF8) } else { @() }
-        $candidates = @(New-XhttpPool -MinSpeed $MinSpeed -Map $mapRows -HistoryRows $past -LastReport $last -ArchiveRows $returning -Count ([math]::Min(120, $MaxNodes)))
+        $candidates = @(New-XhttpPool -MinSpeed $effectiveMinSpeed -Map $mapRows -HistoryRows $past -LastReport $last -ArchiveRows $returning -Count ([math]::Min(120, $MaxNodes)))
         if ($candidates.Count -lt $MinCount) { throw '候选不足' }
         Save-XhttpFile -Path $pool -Lines ($candidates | ConvertTo-Csv -NoTypeInformation)
         $inputFile = $pool
         if ($DailyBytes -gt 0) {
-            Save-XhttpFile -Path $budgetFile -Lines @([string]($used + $size * $slots * 3))
+            Save-XhttpFile -Path $budgetFile -Lines @([string]($used + $initialCost * $slots))
         }
     }
 
-    & "$PSScriptRoot/measure-xhttp.ps1" -Pool $inputFile -Report $report -MaxWarmLatency $ranking.MaxWarmLatency -Bytes $size -DownloadWindowSeconds $windowSec -Finalists ([math]::Max(1, $slots))
+    & "$PSScriptRoot/measure-xhttp.ps1" -Pool $inputFile -Report $report -MaxWarmLatency $profile.MaxWarmLatency `
+        -Bytes $profile.InitialBytes -DownloadWindowSeconds $profile.InitialWindowSec `
+        -DownloadRounds $profile.InitialDownloadRounds -Finalists ([math]::Max(1, $slots))
 
     $results = @(Import-Csv -LiteralPath $report -Encoding UTF8)
     $initialAnomalous = Test-XhttpBatchAnomaly -Rows $results
     if ($light) {
-        Write-XhttpStageSummary -Stage 'Light' -Rows $results -Anomalous $initialAnomalous -Ledger '跳过轻量任务' -MaxWarmLatency $maxWarmLatency -MinSpeed $MinSpeed
+        Write-XhttpStageSummary -Stage 'Light' -Rows $results -Anomalous $initialAnomalous -Ledger '跳过轻量任务' -MaxWarmLatency $profile.MaxWarmLatency -MinSpeed $effectiveMinSpeed
         if ($initialAnomalous) { throw '轻量探测整批异常，保留旧结果' }
     }
     else {
         $actual = [long](($results | Measure-Object Payload -Sum).Sum)
         Save-XhttpFile -Path $budgetFile -Lines @([string]($used + $actual))
         $ledger = if ($initialAnomalous) { '跳过异常批次' } else { '待复核后合并' }
-        Write-XhttpStageSummary -Stage '初筛' -Rows $results -Anomalous $initialAnomalous -Ledger $ledger -MaxWarmLatency $maxWarmLatency -MinSpeed $MinSpeed
+        Write-XhttpStageSummary -Stage '初筛' -Rows $results -Anomalous $initialAnomalous -Ledger $ledger -MaxWarmLatency $profile.MaxWarmLatency -MinSpeed $effectiveMinSpeed
         if ($initialAnomalous) { throw '初筛整批异常，保留旧结果' }
         if ($results | Where-Object { [int]$_.Attempts -gt 0 } | Select-Object -First 1) {
             Save-XhttpFile -Path $recent -Lines ($results | ConvertTo-Csv -NoTypeInformation)
@@ -218,15 +240,18 @@ try {
         if ($runoff.Count -lt $MinCount) { throw '复核候选不足，保留旧结果' }
         $used += $actual
         if ($DailyBytes -gt 0) {
-            $available = Get-DownloadPlan -Budget $DailyBytes -Used $used -Size $size -Finalists $runoff.Count -Rounds 3
+            $available = Get-DownloadPlan -Budget $DailyBytes -Used $used -Size $profile.RunoffBytes `
+                -Finalists $runoff.Count -Rounds $profile.RunoffDownloadRounds
             if ($available -lt $runoff.Count) { throw '剩余预算不足以复核，保留旧结果' }
-            $reserved = $size * $runoff.Count * 3
+            $reserved = $profile.RunoffBytes * $runoff.Count * $profile.RunoffDownloadRounds
             Save-XhttpFile -Path $budgetFile -Lines @([string]($used + $reserved))
         }
         $runoffPath = Join-Path $StateDir 'runoff.csv'
         Save-XhttpFile -Path $runoffPath -Lines ($runoff | ConvertTo-Csv -NoTypeInformation)
         $report = Join-Path $StateDir ('probe-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fffffff') + '.csv')
-        & "$PSScriptRoot/measure-xhttp.ps1" -Pool $runoffPath -Report $report -MaxWarmLatency $ranking.MaxWarmLatency -Bytes $size -DownloadWindowSeconds $windowSec -Finalists $runoff.Count
+        & "$PSScriptRoot/measure-xhttp.ps1" -Pool $runoffPath -Report $report -MaxWarmLatency $profile.MaxWarmLatency `
+            -Bytes $profile.RunoffBytes -DownloadWindowSeconds $profile.RunoffWindowSec `
+            -DownloadRounds $profile.RunoffDownloadRounds -Finalists $runoff.Count
         $verified = @(Import-Csv -LiteralPath $report -Encoding UTF8)
         $actual = [long](($verified | Measure-Object Payload -Sum).Sum)
         Save-XhttpFile -Path $budgetFile -Lines @([string]($used + $actual))
@@ -237,7 +262,7 @@ try {
         $ledger = if (!$samples.Count) { '跳过，无可写样本' }
             elseif ($runoffAnomalous) { "跳过异常复核，仅写未复核初筛$($samples.Count)条" }
             else { "合并写入$($samples.Count)条" }
-        Write-XhttpStageSummary -Stage '复核' -Rows $verified -Anomalous $runoffAnomalous -Ledger $ledger -MaxWarmLatency $maxWarmLatency -MinSpeed $MinSpeed
+        Write-XhttpStageSummary -Stage '复核' -Rows $verified -Anomalous $runoffAnomalous -Ledger $ledger -MaxWarmLatency $profile.MaxWarmLatency -MinSpeed $effectiveMinSpeed
         if ($runoffAnomalous) { throw '复核整批异常，保留旧结果' }
     }
 

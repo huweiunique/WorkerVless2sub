@@ -10,7 +10,7 @@
     [double]$MaxWarmLatency = 450,
     [string]$ArchivePath,
     [string]$PeakReport,
-    [double]$PeakMaxWarmLatency = 350
+    [double]$PeakMaxWarmLatency = 300
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'xhttp-common.ps1')
@@ -66,8 +66,9 @@ $ranked = foreach ($row in $rows) {
         $source = $prior
     }
     else {
-        if ($downloads -lt [math]::Ceiling(2.0 * $n / 3.0)) { $cut.Downloads++; continue }
-        $success = ($n + [math]::Min($n, $downloads)) / (2.0 * $n)
+        $dlRounds = Get-XhttpDownloadRounds -Row $row
+        if ($downloads -lt [math]::Ceiling(2.0 * $dlRounds / 3.0)) { $cut.Downloads++; continue }
+        $success = (1.0 + [math]::Min($dlRounds, $downloads) / [double]$dlRounds) / 2.0
         $source = $row
     }
     $sustained = To-Double $source.Sustained (To-Double $source.Speed)

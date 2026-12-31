@@ -386,6 +386,7 @@ try {
     if ($Xhttp) {
         $measure.Remove('MeasureOnly')
         if (-not $PSBoundParameters.ContainsKey('MaxLatency')) { $measure.MaxLatency = 400 }
+        if (-not $PSBoundParameters.ContainsKey('MinSpeed')) { $measure.Remove('MinSpeed') }
         if (!$MaxNodes) { $measure.MaxNodes = 120 }
         & "$PSScriptRoot/run-xhttp.ps1" @measure -StateDir $logDir
     } else {

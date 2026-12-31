@@ -16,7 +16,8 @@ param(
         'https://ash-speed.hetzner.com/100MB.bin',
         'https://speed.cloudflare.com/__down?bytes={bytes}'
     ),
-    [double]$MaxWarmLatency = 450
+    [double]$MaxWarmLatency = 450,
+    [ValidateRange(0, 5)][int]$DownloadRounds = 0
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -136,6 +137,8 @@ finally {
 }
 
 $minPass = [int][math]::Ceiling($Rounds * 2.0 / 3.0)
+$dlRounds = if ($DownloadRounds -gt 0) { $DownloadRounds } else { $Rounds }
+$minDlPass = [int][math]::Ceiling($dlRounds * 2.0 / 3.0)
 $commonPath = Join-Path $PSScriptRoot 'xhttp-common.ps1'
 $curlRawCode = ${function:Invoke-CurlRaw}.ToString()
 $mirrorCounts = @{}
@@ -207,9 +210,9 @@ try {
     # 阶段 2C：逐个随机顺序窗口化持续吞吐下载；遇镜像 403/429/5xx 当次切换下一镜像重试，不误伤节点。
     if ($Bytes -gt 0 -and $selectedFinalists.Count -gt 0) {
         $mirrorIdx = 0
-        for ($round = 0; $round -lt $Rounds; $round++) {
-            $rem = $Rounds - $round
-            $activeGood = @($selectedFinalists | Where-Object { ($_.Rates.Count + $rem) -ge $minPass })
+        for ($round = 0; $round -lt $dlRounds; $round++) {
+            $rem = $dlRounds - $round
+            $activeGood = @($selectedFinalists | Where-Object { ($_.Rates.Count + $rem) -ge $minDlPass })
             if ($activeGood.Count -eq 0) { break }
             $orderedGood = if ($activeGood.Count -gt 1) { @($activeGood | Get-Random -Count $activeGood.Count) } else { $activeGood }
             foreach ($row in $orderedGood) {
@@ -301,6 +304,7 @@ $reportRows = foreach ($row in $rows) {
         DownloadTTFB = [math]::Round($dlTtfb, 2)
         Reused       = $row.Reused
         Payload      = $row.Payload
+        DownloadRounds = $dlRounds
     }
 }
 Save-XhttpFile -Path $Report -Lines ($reportRows | ConvertTo-Csv -NoTypeInformation)

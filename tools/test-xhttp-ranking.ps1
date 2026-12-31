@@ -77,6 +77,7 @@ try {
         [pscustomobject]@{ IP='104.16.1.3'; Source='probe'; Latency=0; UpdatedUtc=$now.ToString('o') }
         [pscustomobject]@{ IP='104.16.1.4'; Source='probe'; Latency=120; UpdatedUtc=$now.AddHours(-169).ToString('o') }
         [pscustomobject]@{ IP='104.16.1.5'; Source='probe'; Latency='NaN'; UpdatedUtc=$now.ToString('o') }
+        [pscustomobject]@{ IP='104.16.1.7'; Source='probe'; Latency=401; UpdatedUtc=$now.ToString('o') }
     )
     $clean = @(Merge-ColoMapRows -ExistingRows $dirty -FreshCensusRows @() -NowUtc $now -ProbeReportRows @(
         [pscustomobject]@{ IP='104.16.1.1'; Region='SIN'; Rounds=3; OK=3; Warm=80 }
@@ -86,8 +87,10 @@ try {
         [pscustomobject]@{ IP='104.16.1.5'; Region='SIN'; Rounds=3; OK=3; Warm=0; Latency=90 }
         [pscustomobject]@{ IP='127.0.0.1'; Region='SIN'; Rounds=3; OK=3; Warm=90 }
         [pscustomobject]@{ IP='104.16.1.6'; Region='XX'; Rounds=3; OK=3; Warm=90 }
+        [pscustomobject]@{ IP='104.16.1.8'; Region='SIN'; Rounds=3; OK=3; Warm=401; Latency=90 }
+        [pscustomobject]@{ IP='104.16.1.9'; Region='SIN'; Rounds=3; OK=3; Warm=400 }
     ))
-    if ($clean.Count -ne 2 -or $clean[0].UpdatedUtc -ne $oldCensus[0].UpdatedUtc -or $clean[0].Region -ne 'NRT' -or
+    if ($clean.Count -ne 3 -or $clean[2].IP -ne '104.16.1.9' -or $clean[0].UpdatedUtc -ne $oldCensus[0].UpdatedUtc -or $clean[0].Region -ne 'NRT' -or
         $clean[1].Latency -ne 85 -or $clean[1].Region -ne 'SIN' -or $clean[1].UpdatedUtc -ne $now.ToString('o')) {
         throw '旧 probe 清理、有效探测更新或普查时间保护失败'
     }
@@ -103,6 +106,10 @@ try {
         @($extra | Sort-Object -Unique).Count -ne 4 -or @($extra -notlike '104.16.3.*').Count) { throw '漏段扩展错误' }
 
     # 5. 自适应候选池（按地区真实下载成功率+热延迟加权并保留探索）
+    $orderedPool = @(New-XhttpPool -Map ($oldCensus + $freshCensus[0]) -Count 3)
+    if (($orderedPool.'IP 地址' -join ',') -ne '104.16.2.1,104.16.1.1,104.16.1.2') {
+        throw '候选池未优先选择普查地址或同来源延迟排序错误'
+    }
     $mapForPool = @(
         (1..6 | ForEach-Object { [pscustomobject]@{ IP = "104.16.$_.1"; Subnet = "104.16.$_"; Region = 'SIN'; Latency = 80 + $_ } })
         (1..6 | ForEach-Object { [pscustomobject]@{ IP = "162.159.$_.1"; Subnet = "162.159.$_"; Region = 'DEN'; Latency = 190 + $_ } })
@@ -134,7 +141,7 @@ try {
     }
 
     $speedReport = foreach ($region in 'SIN','DEN','NRT') {
-        [pscustomobject]@{ Region=$region; Attempts=3; Downloads=3; OK=3; Rounds=3; Warm=100; Jitter=10
+        [pscustomobject]@{ Region=$region; Attempts=1; Downloads=1; DownloadRounds=1; OK=3; Rounds=3; Warm=100; Jitter=10
             Speed=9; Sustained=if ($region -eq 'SIN') { 4.99 } else { 5 }
             Worst=if ($region -eq 'DEN') { 2.49 } else { 2.5 } }
     }
@@ -242,6 +249,27 @@ IP,Region,Order,Rounds,OK,Downloads,Latency,Jitter,Speed
 
     & $rank -Report $inputFile -OutputPath $outputFile -History $history -Light
     if (@(Import-Csv -LiteralPath $outputFile -Encoding UTF8).Count -ne 3) { throw '轻量刷新失败' }
+
+    $roundHistory = Join-Path $dir 'round-history.csv'
+    $roundRows = @'
+IP,Region,Rounds,OK,DownloadRounds,Downloads,Warm,Cold,Jitter,Sustained,Worst
+104.16.1.1,NRT,3,3,1,1,180,600,10,6,4
+104.16.2.1,NRT,3,3,2,1,180,600,10,6,4
+104.16.3.1,NRT,3,3,2,2,180,600,10,6,4
+104.16.4.1,NRT,3,3,3,2,180,600,10,6,4
+'@ | ConvertFrom-Csv
+    $passed = @($roundRows | Where-Object { Test-XhttpDownloadQualified -Row $_ -MinSpeed 5 })
+    if (($passed.IP -join ',') -ne '104.16.1.1,104.16.3.1,104.16.4.1') { throw '下载轮数达标判定错误' }
+    $roundRows | Export-Csv $inputFile -NoTypeInformation
+    & $rank -Report $inputFile -OutputPath $outputFile -History $roundHistory
+    $scores = @(Import-Csv $roundHistory)
+    if (($scores.IP -join ',') -ne ($passed.IP -join ',') -or [double]$scores[0].Success -ne 1 -or
+        [double]$scores[1].Success -ne 1 -or $scores[0].Score -ne $scores[1].Score -or
+        [double]$scores[2].Success -ne 0.8333) { throw '下载成功率或评分未按独立轮数计算' }
+    $roundRows[3] | Select-Object * -ExcludeProperty DownloadRounds | Export-Csv $inputFile -NoTypeInformation
+    $legacyHistory = Join-Path $dir 'legacy-history.csv'
+    & $rank -Report $inputFile -OutputPath $outputFile -History $legacyHistory -MinCount 1
+    if ((Import-Csv $legacyHistory).Score -ne $scores[2].Score) { throw '旧报告 2/3 下载评分不兼容' }
 
     # 新 18 列输入与劣质地区隔离测试（质量门槛阻止劣质地区借地区配额挤进榜单）
     $richReport = Join-Path $dir 'rich.csv'
@@ -470,10 +498,10 @@ IP,Region,Order,Rounds,OK,Downloads,Attempts,Latency,Cold,Warm,Jitter,Speed,Tota
     $peakFile = Join-Path $dir 'peak.csv'
     $peakRows = @'
 Region,Rounds,OK,Warm,Cold,Jitter,Downloads,Sustained,Worst
- aaa ,3,3,350,600,10,3,4,3
-AAA,3,3,351,600,10,3,6,4
+ aaa ,3,3,300,600,10,3,4,3
+AAA,3,3,301,600,10,3,6,4
 AAA,3,3,250,600,10,1,6,4
-BBB,3,3,350,600,10,2,5,2.5
+BBB,3,3,300,600,10,2,5,2.5
 BBB,3,3,351,600,10,3,6,4
 BBB,3,3,351,600,10,3,6,4
 CCC,3,3,351,600,10,3,6,4
@@ -481,6 +509,15 @@ CCC,3,3,351,600,10,3,6,4
 '@ | ConvertFrom-Csv
     $penalized = Get-XhttpPeakPenalizedRegions -Rows $peakRows
     if ($penalized.Count -ne 1 -or !$penalized['AAA']) { throw '高峰地区样本数或延迟、下载达标判定错误' }
+    $tested = @(foreach ($region in 'DDD','EEE','FFF') {
+        $attempted = @{ DDD=0; EEE=2; FFF=3 }[$region]
+        foreach ($i in 1..5) {
+            [pscustomobject]@{ Region=$region; Rounds=3; OK=3; Warm=200; Cold=600; Jitter=10
+                Attempts=[int]($i -le $attempted); DownloadRounds=1; Downloads=0; Sustained=0; Worst=0 }
+        }
+    })
+    $penalized = Get-XhttpPeakPenalizedRegions -Rows ($tested + $peakRows[3])
+    if ($penalized.Count -ne 1 -or !$penalized['FFF']) { throw '高峰扣分错误计入未下载的节点' }
     $peakRows | Export-Csv $peakFile -NoTypeInformation
     $regions = 'AAA','BBB','CCC'
     $candidates = @(for ($i = 0; $i -lt $regions.Count; $i++) {
@@ -540,24 +577,36 @@ if ($IpListFile) {
 }
 '@ | Set-Content "$sandbox/update-cf-ip.ps1"
     @'
-param($Pool,$Report,$MaxWarmLatency,$Bytes)
-if ($MaxWarmLatency -ne $fixture.Limit) { throw '探测门槛错误' }
+param($Pool,$Report,$MaxWarmLatency,$Bytes,$DownloadRounds,$DownloadWindowSeconds,$Finalists)
+if ($MaxWarmLatency -ne 300 -or $DownloadWindowSeconds -ne 5) { throw '探测门槛或下载窗口错误' }
 $initial = (Split-Path -Leaf $Pool) -eq 'pool.csv'
+if ($initial) {
+    if ($Bytes -ne 4000000 -or $DownloadRounds -ne 1 -or $Finalists -ne $fixture.Finalists) { throw '初筛参数错误' }
+}
+elseif ((Split-Path -Leaf $Pool) -eq 'runoff.csv') {
+    if ($Bytes -ne 5000000 -or $DownloadRounds -ne 2 -or $Finalists -ne @(Import-Csv $Pool).Count) { throw '复核参数错误' }
+}
+elseif ($Bytes -ne 0 -or $DownloadRounds -ne 0) { throw 'Light 不应下载' }
+if ($fixture.CheckBudget) {
+    $reserved = if ($initial) { 12000000 } else { 42000000 }
+    if ([long](Get-Content "$state/daily-bytes-*.txt") -ne $reserved) { throw '预算预留错误' }
+}
 $broken = if ($initial) { $fixture.InitialBad } else { $fixture.RunoffBad }
-$attempts = if ($broken -or !$Bytes -or ($initial -and $fixture.NoDownloads)) { 0 } else { 3 }
+$attempts = if ($broken -or !$Bytes -or ($initial -and $fixture.NoDownloads)) { 0 } else { $DownloadRounds }
 Import-Csv $Pool | ForEach-Object {
     [pscustomobject]@{
         IP=$_.'IP 地址'; Region=$_.'地区码'; Rounds=3; OK=if ($broken) { 0 } else { 3 }
         Warm=if ($initial) { $MaxWarmLatency } else { 200 }
-        Cold=600; Jitter=20; Reused=if ($broken) { 0 } else { 3 }; Payload=0; Attempts=$attempts; Downloads=$attempts
-        Sustained=6; Worst=4; TotalSpeed=5
+        Cold=600; Jitter=20; Reused=if ($broken) { 0 } else { 3 }; Payload=$Bytes * $attempts
+        Attempts=$attempts; Downloads=$attempts; DownloadRounds=$DownloadRounds
+        Sustained=if ($fixture.Slow) { 3 } else { 6 }; Worst=3; TotalSpeed=3
     }
 } | Export-Csv $Report -NoTypeInformation
 '@ | Set-Content "$sandbox/measure-xhttp.ps1"
     function Start-Sleep { param($Seconds) if ($Seconds -ne 30) { throw '普查冷却时间错误' }; $fixture.Cooled++ }
     function Get-NetTCPSetting { @{ DynamicPortRangeStartPort=49152; DynamicPortRangeNumberOfPorts=16384 } }
     function Get-NetTCPConnection { @() }
-    $fixture = @{ Census=0; Cooled=0; Limit=350 }
+    $fixture = @{ Census=0; Cooled=0; Finalists=20 }
     $state = Join-Path $sandbox 'state'
     $board = Join-Path $sandbox 'board.csv'
     $run = Join-Path $sandbox 'run-xhttp.ps1'
@@ -572,9 +621,9 @@ Import-Csv $Pool | ForEach-Object {
         @(Import-Csv $refreshFile).Count -ne 12 -or @(Import-Csv $board).Count -ne 12) {
         throw 'Refresh 初始化、复核覆盖或记账错误'
     }
-    $fixture.Limit = 300
     & $run @argsRun -Mode Light -ForceCensus
     if ($fixture.Census -ne 2 -or @(Get-ChildItem $ledger).Count -ne 1) { throw 'Light 触发普查或写入账本' }
+    $fixture.Finalists = 24
     & $run @argsRun -Mode Full
     if ($fixture.Census -ne 2 -or !(Test-Path "$state/last-download-Full.csv")) { throw '新鲜缓存或分模式下载记录错误' }
 
@@ -587,7 +636,7 @@ Import-Csv $Pool | ForEach-Object {
     $expired | Export-Csv $mapFile -NoTypeInformation
     $priorIps = (Import-Csv $board).'IP 地址'
     $refreshHash = (Get-FileHash $refreshFile).Hash
-    $fixture.Limit = 350
+    $fixture.Finalists = 20
     $fixture.NoDownloads = $true
     Copy-Item $board "$state/shortlist.csv" -Force
     & $run @argsRun -Mode Refresh
@@ -598,7 +647,7 @@ Import-Csv $Pool | ForEach-Object {
         @(Import-Csv "$state/shortlist.csv").Count -or (Compare-Object $priorIps (Import-Csv $board).'IP 地址')) {
         throw 'Refresh 错误普查、零下载覆盖权重或零入围未复核旧榜'
     }
-    $fixture.Limit = 300
+    $fixture.Finalists = 24
     $fixture.InitialBad = $true
     $beforeHashes = (Get-FileHash @($board,$mapFile,"$state/last-download-Full.csv")).Hash
     $beforeCount = @(Get-ChildItem $ledger).Count
@@ -610,7 +659,7 @@ Import-Csv $Pool | ForEach-Object {
 
     $fixture.InitialBad = $false
     $fixture.RunoffBad = $true
-    $fixture.Limit = 350
+    $fixture.Finalists = 20
     $argsRun.MaxNodes = 24
     try { & $run @argsRun -Mode Refresh; throw '复核异常未退出' }
     catch { if ($_.Exception.Message -notlike '复核整批异常*') { throw } }
@@ -644,7 +693,7 @@ Import-Csv $Pool | ForEach-Object {
         $peakMap | Export-Csv "$state/colo-map.csv" -NoTypeInformation
         $peakRows | Export-Csv $refreshFile -NoTypeInformation
         (Get-Item $refreshFile).LastWriteTimeUtc = $now.AddHours(-$case.Hours)
-        $fixture = @{ Limit=if ($case.Mode -eq 'Refresh') { 350 } else { 300 }; NoDownloads=$case.KeepRefreshReport }
+        $fixture = @{ Finalists=if ($case.Mode -eq 'Refresh') { 20 } else { 24 }; NoDownloads=$case.KeepRefreshReport }
         $boards = @("$state/shortlist.csv", $board)
         if ($case.KeepRefreshReport) {
             $peakMap | Select-Object @{n='IP 地址';e={$_.IP}}, @{n='地区码';e={$_.Region}} |
@@ -661,6 +710,30 @@ Import-Csv $Pool | ForEach-Object {
                 throw "$($case.Mode) 使用 $($case.Hours) 小时前的刷新报告时，$(Split-Path -Leaf $path) 高峰扣分错误"
             }
         }
+    }
+    function Get-Date {
+        param([string]$Format)
+        if ($Format) { return Microsoft.PowerShell.Utility\Get-Date -Format $Format }
+        return [datetime]::Today.AddHours($fixture.Hour)
+    }
+    foreach ($case in @(
+        @{ Hour=20; Params=@{}; Pass=$true }
+        @{ Hour=20; Params=@{ MinSpeed=5 }; Pass=$false }
+        @{ Hour=23; Params=@{}; Pass=$false }
+    )) {
+        $fixture = @{ Hour=$case.Hour; Slow=$true; Finalists=3; CheckBudget=$true }
+        $state = Join-Path $sandbox "evening-$($case.Hour)-$($case.Pass)"
+        [void][IO.Directory]::CreateDirectory($state)
+        $peakMap[0..2] | Export-Csv "$state/colo-map.csv" -NoTypeInformation
+        $overrides = $case.Params
+        try {
+            & $run -Mode Refresh -StateDir $state -CsvPath "$state/board.csv" -MaxNodes 3 -DailyBytes 42000000 @overrides
+            if (!$case.Pass -or @(Import-Csv "$state/board.csv").Count -ne 3 -or
+                @(Import-Csv -Path "$state/stability/*.csv" | Where-Object Failed -ne '0').Count) {
+                throw '晚高峰刷新速度门槛或记账错误'
+            }
+        }
+        catch { if ($case.Pass -or $_.Exception.Message -notlike '复核候选不足*') { throw } }
     }
     'PASS'
 }
