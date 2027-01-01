@@ -64,18 +64,18 @@ try {
     $profile = @{
         Full = @{
             MaxWarmLatency = 300; InitialFinalists = 24
-            InitialBytes = 4000000L; InitialWindowSec = 5; InitialDownloadRounds = 1
-            RunoffBytes = 5000000L; RunoffWindowSec = 5; RunoffDownloadRounds = 2
+            InitialBytes = 8000000L; InitialWindowSec = 6; InitialDownloadRounds = 1
+            RunoffBytes = 8000000L; RunoffWindowSec = 6; RunoffDownloadRounds = 2
         }
         Refresh = @{
             MaxWarmLatency = 300; InitialFinalists = 20
-            InitialBytes = 4000000L; InitialWindowSec = 5; InitialDownloadRounds = 1
-            RunoffBytes = 5000000L; RunoffWindowSec = 5; RunoffDownloadRounds = 2
+            InitialBytes = 8000000L; InitialWindowSec = 6; InitialDownloadRounds = 1
+            RunoffBytes = 8000000L; RunoffWindowSec = 6; RunoffDownloadRounds = 2
         }
         Light = @{
             MaxWarmLatency = 300; InitialFinalists = 0
-            InitialBytes = 0L; InitialWindowSec = 5; InitialDownloadRounds = 0
-            RunoffBytes = 0L; RunoffWindowSec = 5; RunoffDownloadRounds = 0
+            InitialBytes = 0L; InitialWindowSec = 6; InitialDownloadRounds = 0
+            RunoffBytes = 0L; RunoffWindowSec = 6; RunoffDownloadRounds = 0
         }
     }[$Mode]
     $sample = @{

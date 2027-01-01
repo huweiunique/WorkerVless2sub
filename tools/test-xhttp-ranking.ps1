@@ -578,17 +578,17 @@ if ($IpListFile) {
 '@ | Set-Content "$sandbox/update-cf-ip.ps1"
     @'
 param($Pool,$Report,$MaxWarmLatency,$Bytes,$DownloadRounds,$DownloadWindowSeconds,$Finalists)
-if ($MaxWarmLatency -ne 300 -or $DownloadWindowSeconds -ne 5) { throw '探测门槛或下载窗口错误' }
+if ($MaxWarmLatency -ne 300 -or $DownloadWindowSeconds -ne 6) { throw '探测门槛或下载窗口错误' }
 $initial = (Split-Path -Leaf $Pool) -eq 'pool.csv'
 if ($initial) {
-    if ($Bytes -ne 4000000 -or $DownloadRounds -ne 1 -or $Finalists -ne $fixture.Finalists) { throw '初筛参数错误' }
+    if ($Bytes -ne 8000000 -or $DownloadRounds -ne 1 -or $Finalists -ne $fixture.Finalists) { throw '初筛参数错误' }
 }
 elseif ((Split-Path -Leaf $Pool) -eq 'runoff.csv') {
-    if ($Bytes -ne 5000000 -or $DownloadRounds -ne 2 -or $Finalists -ne @(Import-Csv $Pool).Count) { throw '复核参数错误' }
+    if ($Bytes -ne 8000000 -or $DownloadRounds -ne 2 -or $Finalists -ne @(Import-Csv $Pool).Count) { throw '复核参数错误' }
 }
 elseif ($Bytes -ne 0 -or $DownloadRounds -ne 0) { throw 'Light 不应下载' }
 if ($fixture.CheckBudget) {
-    $reserved = if ($initial) { 12000000 } else { 42000000 }
+    $reserved = if ($initial) { 24000000 } else { 72000000 }
     if ([long](Get-Content "$state/daily-bytes-*.txt") -ne $reserved) { throw '预算预留错误' }
 }
 $broken = if ($initial) { $fixture.InitialBad } else { $fixture.RunoffBad }
@@ -727,7 +727,7 @@ Import-Csv $Pool | ForEach-Object {
         $peakMap[0..2] | Export-Csv "$state/colo-map.csv" -NoTypeInformation
         $overrides = $case.Params
         try {
-            & $run -Mode Refresh -StateDir $state -CsvPath "$state/board.csv" -MaxNodes 3 -DailyBytes 42000000 @overrides
+            & $run -Mode Refresh -StateDir $state -CsvPath "$state/board.csv" -MaxNodes 3 -DailyBytes 72000000 @overrides
             if (!$case.Pass -or @(Import-Csv "$state/board.csv").Count -ne 3 -or
                 @(Import-Csv -Path "$state/stability/*.csv" | Where-Object Failed -ne '0').Count) {
                 throw '晚高峰刷新速度门槛或记账错误'
